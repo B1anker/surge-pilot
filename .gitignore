@@ -1,0 +1,10 @@
+/target
+.DS_Store
+
+/staging/
+/backups/
+*.conf
+*.sgmodule
+*.list
+*.bak
+*.dconf
