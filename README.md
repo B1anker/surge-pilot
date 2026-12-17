@@ -2,6 +2,10 @@
 
 macOS、Rust 2024、GPUI Kit 与本机 Surge CLI。运行 `cargo run --locked`，只读检查 `cargo run --locked -- --check-live`，使用临时目录和模拟 CLI 运行回归测试 `cargo test --locked`。
 
+## 安装
+
+Apple Silicon Mac，需已安装 Surge。`brew install --cask b1anker/tap/surge-pilot`，首次安装时 Homebrew 会询问是否信任该 cask，回答 y。也可以从 [Releases](https://github.com/B1anker/surge-pilot/releases) 下载 DMG；应用未签名，下载的 DMG 首次打开需在「系统设置 → 隐私与安全性」点「仍要打开」。
+
 ## 正式模式
 
 仅对当前的 AI - DNS Proxy 启用。启动时确认可编辑版本、模块状态、主配置校验以及有序规则的无损读回。检查失败进入只读模式，其他配置或已有独立 JSON 草稿保留草稿模式。启动不会发布任何改动。以侧栏状态为准。
