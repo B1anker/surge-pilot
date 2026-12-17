@@ -4,7 +4,7 @@ macOS、Rust 2024、GPUI Kit 与本机 Surge CLI。运行 `cargo run --locked`�
 
 ## 安装
 
-Apple Silicon Mac，需已安装 Surge。`brew install --cask b1anker/tap/surge-pilot`，首次安装时 Homebrew 会询问是否信任该 cask，回答 y。也可以从 [Releases](https://github.com/B1anker/surge-pilot/releases) 下载 DMG；应用未签名，下载的 DMG 首次打开需在「系统设置 → 隐私与安全性」点「仍要打开」。
+Apple Silicon Mac，需已安装 Surge。`brew install --cask b1anker/tap/surge-pilot`（首次安装时 Homebrew 会询问是否信任该 cask，回答 y），或从 [Releases](https://github.com/B1anker/surge-pilot/releases) 下载 DMG。应用未签名，两种方式装好后首次打开都会被 Gatekeeper 拦截：先尝试打开一次，再到「系统设置 → 隐私与安全性」点「仍要打开」。
 
 ## 正式模式
 
