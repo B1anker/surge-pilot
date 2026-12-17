@@ -15,6 +15,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon_128.png");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
@@ -58,6 +61,7 @@ pub struct SurgePilotApp {
     status_is_error: bool,
     is_dark: bool,
     surge_cli_ready: bool,
+    app_icon: Arc<Image>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -162,6 +166,7 @@ impl SurgePilotApp {
             status_is_error: blocked,
             is_dark: false,
             surge_cli_ready,
+            app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
             _subscriptions: vec![sub1, sub2, dns_sub],
         }
     }
@@ -439,7 +444,6 @@ impl SurgePilotApp {
         let sidebar_accent = cx.theme().sidebar_accent;
         let sidebar_accent_fg = cx.theme().sidebar_accent_foreground;
         let primary = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
         let muted = cx.theme().muted_foreground;
         let success = cx.theme().success;
         let warning = cx.theme().warning;
@@ -568,20 +572,11 @@ impl SurgePilotApp {
                                     .items_center()
                                     .gap_2p5()
                                     .child(
-                                        div()
-                                            .w(px(32.))
-                                            .h(px(32.))
+                                        img(self.app_icon.clone())
+                                            .w(px(36.))
+                                            .h(px(36.))
                                             .rounded_lg()
-                                            .bg(primary)
-                                            .text_color(primary_fg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Icon::new(IconName::Globe)
-                                                    .size(px(16.))
-                                                    .text_color(primary_fg),
-                                            ),
+                                            .flex_shrink_0(),
                                     )
                                     .child(
                                         v_flex()

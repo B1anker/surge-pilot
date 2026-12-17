@@ -1,0 +1,16 @@
+<svg width="1024" height="1024" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#FFFFFF"/>
+  <!-- Left column: Apps & Domains -->
+  <rect x="46" y="68" width="44" height="44" rx="14" fill="#2563EB"/>
+  <rect x="46" y="144" width="44" height="44" rx="14" fill="#DBEAFE"/>
+  <!-- Smooth S-curve mapping lines -->
+  <path d="M90 90 C124 90 124 156 156 156" stroke="#2563EB" stroke-width="12" stroke-linecap="round"/>
+  <path d="M90 166 C122 166 122 96 156 96" stroke="#BFDBFE" stroke-width="10" stroke-linecap="round"/>
+  <!-- Right column: Surge vertical policy bars -->
+  <rect x="162" y="64" width="22" height="62" rx="11" fill="#BFDBFE"/>
+  <rect x="192" y="54" width="22" height="84" rx="11" fill="#93C5FD"/>
+  <rect x="162" y="136" width="52" height="40" rx="20" fill="#2563EB"/>
+  <!-- Active endpoint dots -->
+  <circle cx="68" cy="90" r="6" fill="#FFFFFF"/>
+  <circle cx="194" cy="156" r="7" fill="#38BDF8"/>
+</svg>
