@@ -459,6 +459,31 @@ mod tests {
         );
     }
     #[test]
+    fn live_edit_module_rule_adds_flag_and_undo() {
+        let f = Fake::setup();
+        let mut w = f.workspace();
+        let old = w.rules.clone();
+        w.update_rule(
+            w.rules[0].id,
+            RuleType::DomainSuffix,
+            "github.com",
+            "XFX",
+            "extended-matching",
+            "域名快捷分流",
+        )
+        .unwrap();
+        w.commit_with(&old, &f).unwrap();
+        let module = fs::read_to_string(f.dir.path().join("SurgePilot.sgmodule")).unwrap();
+        assert!(module.contains("DOMAIN-SUFFIX,github.com,XFX,extended-matching # 域名快捷分流"));
+        let edited = w.rules.clone();
+        assert!(w.undo());
+        w.commit_with(&edited, &f).unwrap();
+        assert_eq!(f.workspace().rules, old);
+        let module = fs::read_to_string(f.dir.path().join("SurgePilot.sgmodule")).unwrap();
+        assert!(module.contains("DOMAIN-SUFFIX,github.com,XFX\n"));
+    }
+
+    #[test]
     fn failure_restores_both_files() {
         let f = Fake::setup();
         let mut w = f.workspace();

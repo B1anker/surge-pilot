@@ -1,26 +1,36 @@
 mod dns;
+mod routes;
+pub mod style;
+mod views;
+
+use crate::apps::{InstalledApp, discover_installed_apps};
 use crate::surge::{
     AppTrafficGroup, BackupEntry, ChangeItem, ExternalResource, OverrideRule, PolicyGroup,
     RouteExplain, RuleType, SERVICE_BUNDLES, SurgeWorkspace, create_surge_backup,
     explain_domain_via_cli, fetch_external_resources, fetch_live_traffic, has_surge_cli,
-    list_backups, normalize_input, test_policy_group_latency, update_all_external_resources,
+    list_backups, normalize_input, rule_has_flag, set_rule_flag, test_policy_group_latency,
+    update_all_external_resources,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, h_flex,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
-    theme::{Theme, ThemeMode},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
+use style::{
+    Palette, animated_toast, animated_view, breathing_dot, color_dot, spinning_icon,
+    sync_component_theme,
+};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon_128.png");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ActiveView {
+pub(super) enum ActiveView {
     Routes,
     Dns,
     LiveTraffic,
@@ -32,7 +42,7 @@ enum ActiveView {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RuleKindFilter {
+pub(super) enum RuleKindFilter {
     All,
     AppsOnly,
     DomainsOnly,
@@ -44,14 +54,48 @@ pub struct SurgePilotApp {
     saved: SurgeWorkspace,
     busy: bool,
     active_view: ActiveView,
+    view_transition_seq: u64,
+    // Search & live diagnostics
     search_input: Entity<InputState>,
     diag_input: Entity<InputState>,
     new_rule_type: RuleType,
+    diag_seq: u64,
+    diag_loading_query: Option<String>,
+    // Dedicated 3-step Rule Composer
+    composer_open: bool,
+    composer_seq: u64,
+    composer_type: RuleType,
+    composer_group: String,
+    composer_flags: String,
+    composer_error: Option<String>,
+    composer_value_input: Entity<InputState>,
+    composer_note_input: Entity<InputState>,
+    // Filtering & inline editing
     filter_group_id: Option<String>,
     kind_filter: RuleKindFilter,
     editing_rule_id: Option<u64>,
+    rule_edit_id: Option<u64>,
+    picker_seq: u64,
+    editor_seq: u64,
+    edit_type: RuleType,
+    edit_group: String,
+    edit_flags: String,
+    edit_error: Option<String>,
+    edit_value_input: Entity<InputState>,
+    edit_note_input: Entity<InputState>,
+    highlighted_rule_value: Option<String>,
+    highlight_seq: u64,
+    // Apps & bundles & async states
+    installed_apps: Vec<InstalledApp>,
+    apps_loaded: bool,
+    apps_scanning: bool,
     selected_bundle_id: Option<&'static str>,
+    bundle_seq: u64,
     expanded_group_nodes: Option<String>,
+    group_expand_seq: u64,
+    testing_group_id: Option<String>,
+    traffic_loading: bool,
+    ext_loading: bool,
     group_latency_results: HashMap<String, String>,
     live_traffic: Vec<AppTrafficGroup>,
     external_resources: Vec<ExternalResource>,
@@ -59,8 +103,11 @@ pub struct SurgePilotApp {
     diag_history: Vec<RouteExplain>,
     show_source_code: bool,
     show_private_links: bool,
+    // Status bar + floating animated toast
     status_message: SharedString,
     status_is_error: bool,
+    toast_visible: bool,
+    toast_seq: u64,
     is_dark: bool,
     surge_cli_ready: bool,
     app_icon: Arc<Image>,
@@ -69,6 +116,8 @@ pub struct SurgePilotApp {
 
 impl SurgePilotApp {
     pub fn new(workspace: SurgeWorkspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        sync_component_theme(false, Some(window), cx);
+
         let surge_cli_ready = has_surge_cli();
         let live_traffic = if surge_cli_ready {
             fetch_live_traffic()
@@ -78,24 +127,55 @@ impl SurgePilotApp {
         let external_resources = fetch_external_resources(&workspace.active_profile_name);
         let backups = list_backups();
 
+        let default_group = workspace
+            .groups
+            .iter()
+            .find(|g| g.id != "DIRECT" && g.id != "REJECT" && g.id != "DNS Relay")
+            .or_else(|| workspace.groups.first())
+            .map(|g| g.id.clone())
+            .unwrap_or_else(|| "Proxy".to_string());
+
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入域名或粘贴网址，按回车查看线上规则")
-        });
-        let diag_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
-                "输入要诊断的域名或完整网址，如 github.com、claude.ai、https://openai.com...",
+                "搜索已有规则，或输入域名查 Surge 真实命中（如 baidu.com、github.com）",
             )
         });
+        let diag_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入要诊断的域名或完整网址，如 baidu.com、github.com、claude.ai...")
+        });
+        let composer_value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入域名、网址或关键词，如 baidu.com、api.openai.com")
+        });
+        let composer_note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("备注（可选，例如：国内直连、AI 工具）")
+        });
+        let edit_value_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("匹配值：域名、关键词、进程名或 App 路径")
+        });
+        let edit_note_input = cx.new(|cx| InputState::new(window, cx).placeholder("备注（可选）"));
 
         let sub1 = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.editing_rule_id = None;
+                this.rule_edit_id = None;
                 let text = this.search_input.read(cx).value();
                 let t = text.trim();
                 if !t.is_empty() {
-                    if !t.contains('.') && t.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    let looks_like_path = t.starts_with('/') || t.ends_with(".app/");
+                    if looks_like_path
+                        || (!t.contains('.') && t.chars().next().is_some_and(|c| c.is_uppercase()))
+                    {
                         this.new_rule_type = RuleType::ProcessName;
-                    } else if t.contains('.') && this.new_rule_type == RuleType::ProcessName {
+                    } else if t.contains('.')
+                        && !t.chars().any(char::is_whitespace)
+                        && this.new_rule_type == RuleType::ProcessName
+                        && !this.installed_apps.iter().any(|app| {
+                            app.executable.eq_ignore_ascii_case(t)
+                                || app.bundle_path.eq_ignore_ascii_case(t)
+                        })
+                    {
                         this.new_rule_type = RuleType::DomainSuffix;
                     }
                 }
@@ -109,6 +189,13 @@ impl SurgePilotApp {
                     } else if t.is_empty() {
                         this.new_rule_type = RuleType::DomainSuffix;
                     }
+                }
+                if this.new_rule_type == RuleType::ProcessName {
+                    this.ensure_apps_scanned(cx);
+                    this.diag_loading_query = None;
+                } else {
+                    let q = t.to_string();
+                    this.schedule_live_explain(&q, cx);
                 }
                 cx.notify();
             }
@@ -124,12 +211,41 @@ impl SurgePilotApp {
             }
         });
 
+        let sub3 = cx.subscribe_in(
+            &composer_value_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.composer_error = None;
+                    let text = this.composer_value_input.read(cx).value();
+                    let t = text.trim();
+                    if t.starts_with('/') || t.ends_with(".app/") {
+                        this.set_composer_type(RuleType::ProcessName, cx);
+                    }
+                    cx.notify();
+                }
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_composer(window, cx);
+                }
+            },
+        );
+
+        let sub4 = cx.subscribe_in(
+            &composer_note_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_composer(window, cx);
+                }
+            },
+        );
+
         let (dns, dns_sub) = dns::Panel::new(window, cx);
         let blocked = workspace.error.is_some();
         let status_message = workspace.error.clone().unwrap_or_else(|| {
             if !workspace.is_draft_mode {
                 return format!(
-                    "正式模式 · {} 条规则 · 修改前自动备份",
+                    "正式模式 · {} 条个人规则 · 修改前自动备份并校验",
                     workspace.rules.len()
                 );
             }
@@ -150,14 +266,44 @@ impl SurgePilotApp {
             } else {
                 ActiveView::Routes
             },
+            view_transition_seq: 1,
             search_input,
             diag_input,
             new_rule_type: RuleType::DomainSuffix,
+            diag_seq: 0,
+            diag_loading_query: None,
+            composer_open: false,
+            composer_seq: 0,
+            composer_type: RuleType::DomainSuffix,
+            composer_group: default_group,
+            composer_flags: "extended-matching".to_string(),
+            composer_error: None,
+            composer_value_input,
+            composer_note_input,
             filter_group_id: None,
             kind_filter: RuleKindFilter::All,
             editing_rule_id: None,
+            rule_edit_id: None,
+            picker_seq: 0,
+            editor_seq: 0,
+            edit_type: RuleType::DomainSuffix,
+            edit_group: String::new(),
+            edit_flags: String::new(),
+            edit_error: None,
+            edit_value_input,
+            edit_note_input,
+            highlighted_rule_value: None,
+            highlight_seq: 0,
+            installed_apps: Vec::new(),
+            apps_loaded: false,
+            apps_scanning: false,
             selected_bundle_id: None,
+            bundle_seq: 0,
             expanded_group_nodes: None,
+            group_expand_seq: 0,
+            testing_group_id: None,
+            traffic_loading: false,
+            ext_loading: false,
             group_latency_results: HashMap::new(),
             live_traffic,
             external_resources,
@@ -167,20 +313,214 @@ impl SurgePilotApp {
             show_private_links: false,
             status_message: status_message.into(),
             status_is_error: blocked,
+            toast_visible: false,
+            toast_seq: 0,
             is_dark: false,
             surge_cli_ready,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
-            _subscriptions: vec![sub1, sub2, dns_sub],
+            _subscriptions: vec![sub1, sub2, sub3, sub4, dns_sub],
         }
     }
 
-    fn set_status(&mut self, msg: impl Into<SharedString>, is_error: bool, cx: &mut Context<Self>) {
+    pub(super) fn switch_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
+        if self.active_view != view {
+            self.active_view = view;
+            self.view_transition_seq = self.view_transition_seq.wrapping_add(1);
+            if view == ActiveView::LiveTraffic && self.live_traffic.is_empty() {
+                self.refresh_live_traffic(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_status(
+        &mut self,
+        msg: impl Into<SharedString>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.status_message = msg.into();
         self.status_is_error = is_error;
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast_visible = true;
+        cx.notify();
+
+        let wait_ms = if is_error { 5600 } else { 3800 };
+        let timer = cx
+            .background_executor()
+            .timer(Duration::from_millis(wait_ms));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_seq == seq {
+                    app.toast_visible = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn flash_highlight(&mut self, value: String, cx: &mut Context<Self>) {
+        self.highlight_seq = self.highlight_seq.wrapping_add(1);
+        let seq = self.highlight_seq;
+        self.highlighted_rule_value = Some(value);
+        let timer = cx.background_executor().timer(Duration::from_millis(3200));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.highlight_seq == seq {
+                    app.highlighted_rule_value = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Dedicated 3-Step Rule Composer Actions
+    // -------------------------------------------------------------------------
+    pub(super) fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_open = true;
+        self.composer_seq = self.composer_seq.wrapping_add(1);
+        self.composer_error = None;
+        self.selected_bundle_id = None;
+        if self.composer_type == RuleType::ProcessName {
+            self.ensure_apps_scanned(cx);
+        }
+        let handle = self.composer_value_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
-    fn persist_change(&mut self, action: String, cx: &mut Context<Self>) {
+    pub(super) fn open_composer_with(
+        &mut self,
+        value: String,
+        rt: RuleType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_open = true;
+        self.composer_seq = self.composer_seq.wrapping_add(1);
+        self.composer_error = None;
+        self.selected_bundle_id = None;
+        self.set_composer_type(rt, cx);
+        self.composer_value_input
+            .update(cx, |inp, cx| inp.set_value(value, window, cx));
+        let handle = self.composer_value_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_composer_type(&mut self, rt: RuleType, cx: &mut Context<Self>) {
+        if self.composer_type != rt {
+            self.composer_type = rt;
+            self.composer_flags = match rt {
+                RuleType::DomainSuffix | RuleType::DomainKeyword => "extended-matching".to_string(),
+                RuleType::Domain | RuleType::ProcessName => String::new(),
+            };
+        }
+        if rt == RuleType::ProcessName {
+            self.ensure_apps_scanned(cx);
+        }
+        self.composer_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_val = self.composer_value_input.read(cx).value().to_string();
+        let note = self.composer_note_input.read(cx).value().to_string();
+        let mut flags = self.composer_flags.clone();
+        if self.composer_type.is_app() {
+            flags = set_rule_flag(&flags, "extended-matching", false);
+        } else {
+            flags = set_rule_flag(&flags, "include-children", false);
+        }
+        match self.workspace.upsert_rule_with_options(
+            &raw_val,
+            self.composer_type,
+            &self.composer_group,
+            &flags,
+            &note,
+        ) {
+            Ok(clean) => {
+                self.composer_open = false;
+                self.composer_error = None;
+                self.filter_group_id = None;
+                self.kind_filter = RuleKindFilter::All;
+                self.composer_value_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                self.composer_note_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                self.flash_highlight(clean.clone(), cx);
+                let label = self.workspace.group_label(&self.composer_group);
+                self.persist_change(format!("已新增规则 {clean} →「{label}」"), cx);
+            }
+            Err(e) => {
+                self.composer_error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Debounced Async Live Surge Explanation (for baidu.com / ChinaMax.list)
+    // -------------------------------------------------------------------------
+    pub(super) fn schedule_live_explain(&mut self, raw: &str, cx: &mut Context<Self>) {
+        self.diag_seq = self.diag_seq.wrapping_add(1);
+        let seq = self.diag_seq;
+        if !self.surge_cli_ready || self.new_rule_type.is_app() {
+            self.diag_loading_query = None;
+            return;
+        }
+        let clean = normalize_input(raw, RuleType::DomainSuffix);
+        if clean.is_empty() || !clean.contains('.') {
+            self.diag_loading_query = None;
+            return;
+        }
+        if self
+            .diag_history
+            .iter()
+            .any(|r| r.query.eq_ignore_ascii_case(&clean))
+        {
+            self.diag_loading_query = None;
+            return;
+        }
+        self.diag_loading_query = Some(clean.clone());
+        let timer = cx.background_executor().timer(Duration::from_millis(320));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let should_run = this
+                .update(cx, |app, _| app.diag_seq == seq)
+                .unwrap_or(false);
+            if !should_run {
+                return;
+            }
+            let q_bg = clean.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { explain_domain_via_cli(&q_bg) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.diag_seq != seq {
+                    return;
+                }
+                app.diag_loading_query = None;
+                if let Ok(info) = res {
+                    app.diag_history
+                        .retain(|d| !d.query.eq_ignore_ascii_case(&info.query));
+                    app.diag_history.insert(0, info);
+                    app.diag_history.truncate(16);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn persist_change(&mut self, action: String, cx: &mut Context<Self>) {
         if self.busy || self.workspace.error.is_some() {
             self.workspace = self.saved.clone();
             self.set_status(
@@ -214,7 +554,9 @@ impl SurgePilotApp {
         let mut candidate = std::mem::replace(&mut self.workspace, self.saved.clone());
         let before = self.saved.rules.clone();
         self.busy = true;
-        self.set_status("正在备份、应用并核对 Surge 规则…", false, cx);
+        self.status_message = "正在备份、应用并核对 Surge 规则…".into();
+        self.status_is_error = false;
+        cx.notify();
         let task = cx.background_executor().spawn(async move {
             let result = candidate.publish(&before);
             (candidate, result, list_backups())
@@ -247,66 +589,139 @@ impl SurgePilotApp {
         .detach();
     }
 
-    fn refresh_live_traffic(&mut self, cx: &mut Context<Self>) {
-        self.live_traffic = fetch_live_traffic();
-        self.set_status(
-            format!(
-                "已拉取最近活跃的 {} 个 App 连接记录",
-                self.live_traffic.len()
-            ),
-            false,
-            cx,
-        );
-    }
-
-    fn refresh_external_resources(&mut self, cx: &mut Context<Self>) {
-        match update_all_external_resources() {
-            Ok(msg) => {
-                self.external_resources =
-                    fetch_external_resources(&self.workspace.active_profile_name);
-                self.set_status(msg, false, cx);
-            }
-            Err(e) => {
-                self.set_status(format!("更新订阅/规则集失败: {e}"), true, cx);
-            }
+    pub(super) fn refresh_live_traffic(&mut self, cx: &mut Context<Self>) {
+        if self.traffic_loading {
+            return;
         }
+        self.traffic_loading = true;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { fetch_live_traffic() });
+        cx.spawn(async move |this, cx| {
+            let traffic = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.traffic_loading = false;
+                app.live_traffic = traffic;
+                app.set_status(
+                    format!(
+                        "已拉取最近活跃的 {} 个 App 连接记录",
+                        app.live_traffic.len()
+                    ),
+                    false,
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
-    fn run_group_latency_test(&mut self, group_id: String, cx: &mut Context<Self>) {
-        match test_policy_group_latency(&group_id) {
-            Ok(res) => {
-                self.group_latency_results
-                    .insert(group_id.clone(), res.clone());
-                self.set_status(format!("策略组「{group_id}」测速完成：{res}"), false, cx);
-            }
-            Err(e) => {
-                self.group_latency_results
-                    .insert(group_id.clone(), format!("测速失败: {e}"));
-                self.set_status(format!("策略组「{group_id}」测速失败: {e}"), true, cx);
-            }
+    pub(super) fn refresh_external_resources(&mut self, cx: &mut Context<Self>) {
+        if self.ext_loading {
+            return;
         }
+        self.ext_loading = true;
+        let profile = self.workspace.active_profile_name.clone();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let res = update_all_external_resources();
+            let list = fetch_external_resources(&profile);
+            (res, list)
+        });
+        cx.spawn(async move |this, cx| {
+            let (res, list) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext_loading = false;
+                match res {
+                    Ok(msg) => {
+                        app.external_resources = list;
+                        app.set_status(msg, false, cx);
+                    }
+                    Err(e) => {
+                        app.set_status(format!("更新订阅/规则集失败: {e}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
-    fn run_diagnostics_for(&mut self, domain: &str, cx: &mut Context<Self>) {
+    pub(super) fn run_group_latency_test(&mut self, group_id: String, cx: &mut Context<Self>) {
+        if self.testing_group_id.is_some() {
+            return;
+        }
+        self.testing_group_id = Some(group_id.clone());
+        cx.notify();
+        let gid = group_id.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { test_policy_group_latency(&gid) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.testing_group_id = None;
+                match res {
+                    Ok(info) => {
+                        app.group_latency_results
+                            .insert(group_id.clone(), info.clone());
+                        app.set_status(format!("策略组「{group_id}」测速完成：{info}"), false, cx);
+                    }
+                    Err(e) => {
+                        app.group_latency_results
+                            .insert(group_id.clone(), format!("测速失败: {e}"));
+                        app.set_status(format!("策略组「{group_id}」测速失败: {e}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn run_diagnostics_for(&mut self, domain: &str, cx: &mut Context<Self>) {
         let clean = normalize_input(domain, RuleType::DomainSuffix);
         if clean.is_empty() {
             return;
         }
-        match explain_domain_via_cli(&clean) {
-            Ok(res) => {
-                let node = res.final_node.clone();
-                self.diag_history.retain(|d| d.query != res.query);
-                self.diag_history.insert(0, res);
-                self.diag_history.truncate(10);
-                self.set_status(format!("诊断完成：{clean} → {node}"), false, cx);
-            }
-            Err(e) => {
-                self.set_status(format!("诊断失败: {e}"), true, cx);
-            }
-        }
+        self.diag_seq = self.diag_seq.wrapping_add(1);
+        let seq = self.diag_seq;
+        self.diag_loading_query = Some(clean.clone());
+        cx.notify();
+        let q = clean.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { explain_domain_via_cli(&q) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.diag_seq == seq {
+                    app.diag_loading_query = None;
+                }
+                match res {
+                    Ok(info) => {
+                        let summary = if !info.ruleset_name.is_empty() {
+                            format!(
+                                "诊断完成：{clean} 命中 {} → {}",
+                                info.ruleset_name, info.final_node
+                            )
+                        } else {
+                            format!("诊断完成：{clean} → {}", info.final_node)
+                        };
+                        app.diag_history
+                            .retain(|d| !d.query.eq_ignore_ascii_case(&info.query));
+                        app.diag_history.insert(0, info);
+                        app.diag_history.truncate(16);
+                        app.set_status(summary, false, cx);
+                    }
+                    Err(e) => {
+                        app.set_status(format!("诊断失败: {e}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
-    fn run_diagnostics_from_input(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn run_diagnostics_from_input(&mut self, cx: &mut Context<Self>) {
         let q = self.diag_input.read(cx).value().trim().to_string();
         if !q.is_empty() {
             self.run_diagnostics_for(&q, cx);
@@ -327,12 +742,7 @@ impl SurgePilotApp {
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.is_dark = !self.is_dark;
-        let mode = if self.is_dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(mode, Some(window), cx);
+        sync_component_theme(self.is_dark, Some(window), cx);
         cx.notify();
     }
 
@@ -341,12 +751,14 @@ impl SurgePilotApp {
             self.host_undo(cx);
             return;
         }
+        self.editing_rule_id = None;
+        self.rule_edit_id = None;
         if self.workspace.undo() {
             self.persist_change("已撤销上一步改动".to_string(), cx);
         }
     }
 
-    fn copy_rules(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn copy_rules(&mut self, cx: &mut Context<Self>) {
         if self.workspace.error.is_some() {
             return;
         }
@@ -355,7 +767,7 @@ impl SurgePilotApp {
         self.set_status("已复制完整 [Rule]，含私有规则源，请勿分享", false, cx);
     }
 
-    fn copy_final_config(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn copy_final_config(&mut self, cx: &mut Context<Self>) {
         let content = self.workspace.render_final_config(false);
         if content.is_empty() {
             self.set_status("最终配置不可用，请检查配置状态", true, cx);
@@ -369,7 +781,7 @@ impl SurgePilotApp {
         );
     }
 
-    fn assign_query_to_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+    pub(super) fn assign_query_to_group(&mut self, group_id: String, cx: &mut Context<Self>) {
         let raw = self.search_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
             return;
@@ -381,11 +793,12 @@ impl SurgePilotApp {
         }
         self.filter_group_id = None;
         self.kind_filter = RuleKindFilter::All;
+        self.flash_highlight(clean.clone(), cx);
         let label = self.workspace.group_label(&group_id);
         self.persist_change(format!("已将 {clean} 归入「{label}」"), cx);
     }
 
-    fn assign_direct(
+    pub(super) fn assign_direct(
         &mut self,
         value: String,
         rt: RuleType,
@@ -411,7 +824,12 @@ impl SurgePilotApp {
         self.persist_change(format!("已将 {clean} 归入「{label}」"), cx);
     }
 
-    fn apply_bundle(&mut self, bundle_id: &'static str, group_id: String, cx: &mut Context<Self>) {
+    pub(super) fn apply_bundle(
+        &mut self,
+        bundle_id: &'static str,
+        group_id: String,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(bundle) = SERVICE_BUNDLES.iter().find(|b| b.id == bundle_id) {
             self.workspace.apply_bundle(bundle, &group_id);
             self.selected_bundle_id = None;
@@ -427,179 +845,400 @@ impl SurgePilotApp {
         }
     }
 
-    fn move_rule(&mut self, rule_id: u64, group_id: String, cx: &mut Context<Self>) {
+    pub(super) fn move_rule(&mut self, rule_id: u64, group_id: String, cx: &mut Context<Self>) {
         if let Some(val) = self.workspace.move_rule(rule_id, &group_id) {
             self.editing_rule_id = None;
+            self.flash_highlight(val.clone(), cx);
             let label = self.workspace.group_label(&group_id);
             self.persist_change(format!("已将 {val} 切换至「{label}」"), cx);
         }
     }
 
-    fn toggle_rule(&mut self, rule_id: u64, cx: &mut Context<Self>) {
+    pub(super) fn toggle_rule(&mut self, rule_id: u64, cx: &mut Context<Self>) {
         if let Some((val, enabled)) = self.workspace.toggle_rule(rule_id) {
             let state = if enabled { "启用" } else { "暂停" };
             self.persist_change(format!("规则 {val} 已{state}"), cx);
         }
     }
 
-    fn delete_rule(&mut self, rule_id: u64, cx: &mut Context<Self>) {
+    pub(super) fn delete_rule(&mut self, rule_id: u64, cx: &mut Context<Self>) {
         if let Some(val) = self.workspace.delete_rule(rule_id) {
             if self.editing_rule_id == Some(rule_id) {
                 self.editing_rule_id = None;
+            }
+            if self.rule_edit_id == Some(rule_id) {
+                self.rule_edit_id = None;
             }
             self.persist_change(format!("已移除 {val}"), cx);
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Clean 6-Module Sidebar (No redundant group filter clutter!)
-    // -------------------------------------------------------------------------
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar_bg = cx.theme().sidebar;
-        let sidebar_border = cx.theme().sidebar_border;
-        let sidebar_fg = cx.theme().sidebar_foreground;
-        let sidebar_accent = cx.theme().sidebar_accent;
-        let sidebar_accent_fg = cx.theme().sidebar_accent_foreground;
-        let primary = cx.theme().primary;
-        let muted = cx.theme().muted_foreground;
-        let success = cx.theme().success;
-        let warning = cx.theme().warning;
-        let secondary = cx.theme().secondary;
+    pub(super) fn ensure_apps_scanned(&mut self, cx: &mut Context<Self>) {
+        if self.apps_loaded || self.apps_scanning {
+            return;
+        }
+        self.apps_scanning = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { discover_installed_apps() });
+        cx.spawn(async move |this, cx| {
+            let apps = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.installed_apps = apps;
+                app.apps_loaded = true;
+                app.apps_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
+    pub(super) fn rescan_apps(&mut self, cx: &mut Context<Self>) {
+        if self.apps_scanning {
+            return;
+        }
+        self.apps_scanning = true;
+        self.apps_loaded = false;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { discover_installed_apps() });
+        cx.spawn(async move |this, cx| {
+            let apps = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.installed_apps = apps;
+                app.apps_loaded = true;
+                app.apps_scanning = false;
+                app.set_status(
+                    format!("已扫描到 {} 个本机 App", app.installed_apps.len()),
+                    false,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_rule_editor(
+        &mut self,
+        rule: &OverrideRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rule_edit_id = Some(rule.id);
+        self.editing_rule_id = None;
+        self.editor_seq = self.editor_seq.wrapping_add(1);
+        self.edit_type = rule.rule_type;
+        self.edit_group = rule.group.clone();
+        self.edit_flags = rule.extra_flags.clone();
+        self.edit_error = None;
+        self.edit_value_input.update(cx, |input, cx| {
+            input.set_value(rule.value.clone(), window, cx)
+        });
+        self.edit_note_input.update(cx, |input, cx| {
+            input.set_value(rule.note.clone(), window, cx)
+        });
+        cx.notify();
+    }
+
+    pub(super) fn save_rule_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(rule_id) = self.rule_edit_id else {
+            return;
+        };
+        let value = self.edit_value_input.read(cx).value().to_string();
+        let note = self.edit_note_input.read(cx).value().to_string();
+        let mut flags = self.edit_flags.clone();
+        if self.edit_type.is_app() {
+            flags = set_rule_flag(&flags, "extended-matching", false);
+        } else {
+            flags = set_rule_flag(&flags, "include-children", false);
+        }
+        match self.workspace.update_rule(
+            rule_id,
+            self.edit_type,
+            &value,
+            &self.edit_group,
+            &flags,
+            &note,
+        ) {
+            Ok(clean) => {
+                self.rule_edit_id = None;
+                self.edit_error = None;
+                self.flash_highlight(clean.clone(), cx);
+                self.persist_change(format!("已更新规则 {clean}"), cx);
+            }
+            Err(e) => {
+                self.edit_error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn toggle_rule_flag(&mut self, rule_id: u64, flag: &str, cx: &mut Context<Self>) {
+        let Some(rule) = self.workspace.rules.iter().find(|r| r.id == rule_id) else {
+            return;
+        };
+        let enabled = !rule_has_flag(&rule.extra_flags, flag);
+        match self.workspace.update_rule_flag(rule_id, flag, enabled) {
+            Ok(Some(value)) => {
+                if self.rule_edit_id == Some(rule_id) {
+                    self.edit_flags = set_rule_flag(&self.edit_flags, flag, enabled);
+                }
+                self.persist_change(
+                    format!(
+                        "已{} {value} 的 {flag}",
+                        if enabled { "开启" } else { "关闭" }
+                    ),
+                    cx,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => self.set_status(e, true, cx),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Refined Grouped Sidebar with Breathing Live Indicator
+    // -------------------------------------------------------------------------
+    fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let active_rule_count = self.workspace.rules.iter().filter(|r| r.enabled).count();
         let changes_count = self.workspace.compute_changes().len();
 
-        let nav_items: [(ActiveView, &str, IconName, Option<String>); 8] = [
+        let nav_groups: [(&str, &[(ActiveView, &str, IconName, Option<String>)]); 3] = [
             (
-                ActiveView::Routes,
-                "我的路由",
-                IconName::Search,
-                Some(active_rule_count.to_string()),
+                "分流管理",
+                &[
+                    (
+                        ActiveView::Routes,
+                        "我的路由",
+                        IconName::Network,
+                        Some(active_rule_count.to_string()),
+                    ),
+                    (
+                        ActiveView::LiveTraffic,
+                        "实时流量",
+                        IconName::Globe,
+                        Some(self.live_traffic.len().to_string()),
+                    ),
+                    (
+                        ActiveView::Groups,
+                        "策略组与测速",
+                        IconName::LayoutDashboard,
+                        Some(self.workspace.groups.len().to_string()),
+                    ),
+                ],
             ),
             (
-                ActiveView::LiveTraffic,
-                "实时流量",
-                IconName::Globe,
-                Some(self.live_traffic.len().to_string()),
+                "网络与诊断",
+                &[
+                    (
+                        ActiveView::Diagnostics,
+                        "路由诊断",
+                        IconName::Inspector,
+                        None,
+                    ),
+                    (ActiveView::Dns, "DNS 与 Host", IconName::HardDrive, None),
+                    (
+                        ActiveView::Subscriptions,
+                        "机场与订阅",
+                        IconName::RefreshCw,
+                        Some(self.external_resources.len().to_string()),
+                    ),
+                ],
             ),
             (
-                ActiveView::Subscriptions,
-                "机场与订阅",
-                IconName::Replace,
-                Some(self.external_resources.len().to_string()),
-            ),
-            (
-                ActiveView::Groups,
-                "策略组与测速",
-                IconName::LayoutDashboard,
-                Some(self.workspace.groups.len().to_string()),
-            ),
-            (ActiveView::Dns, "DNS 与 Host", IconName::Globe, None),
-            (ActiveView::Diagnostics, "路由诊断", IconName::Info, None),
-            (
-                ActiveView::ChangesAndBackups,
-                "变更与备份",
-                IconName::File,
-                if changes_count > 0 {
-                    Some(format!("+{changes_count}"))
-                } else {
-                    Some(self.backups.len().to_string())
-                },
-            ),
-            (
-                ActiveView::FinalConfig,
-                "最终配置",
-                IconName::FileText,
-                None,
+                "版本与配置",
+                &[
+                    (
+                        ActiveView::ChangesAndBackups,
+                        "变更与备份",
+                        IconName::GalleryVerticalEnd,
+                        if changes_count > 0 {
+                            Some(format!("+{changes_count}"))
+                        } else {
+                            Some(self.backups.len().to_string())
+                        },
+                    ),
+                    (
+                        ActiveView::FinalConfig,
+                        "最终配置",
+                        IconName::FileText,
+                        None,
+                    ),
+                ],
             ),
         ];
 
-        let nav_elements: Vec<_> = nav_items
+        let nav_sections: Vec<AnyElement> = nav_groups
             .into_iter()
-            .map(|(view, title, icon_name, badge)| {
-                let is_active = self.active_view == view;
-                h_flex()
-                    .id(SharedString::from(format!("nav-{title}")))
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .when(is_active, |el| {
-                        el.bg(sidebar_accent)
-                            .text_color(sidebar_accent_fg)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!is_active, |el| {
-                        el.text_color(sidebar_fg)
-                            .hover(move |s| s.bg(sidebar_accent.opacity(0.65)))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_view = view;
-                        if view == ActiveView::LiveTraffic && this.live_traffic.is_empty() {
-                            this.live_traffic = fetch_live_traffic();
-                        }
-                        cx.notify();
-                    }))
-                    .child(
+            .map(|(section_title, items)| {
+                let rows: Vec<_> = items
+                    .iter()
+                    .map(|(view, title, icon_name, badge)| {
+                        let view = *view;
+                        let is_active = self.active_view == view;
                         h_flex()
+                            .id(SharedString::from(format!("nav-{title}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_xl()
                             .items_center()
-                            .gap_2p5()
-                            .child(Icon::new(icon_name).size(px(15.)).text_color(if is_active {
-                                primary
-                            } else {
-                                muted
+                            .justify_between()
+                            .relative()
+                            .cursor_pointer()
+                            .when(is_active, |el| {
+                                el.bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .shadow(p.subtle_shadows())
+                                    .text_color(p.fg)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!is_active, |el| {
+                                el.border_1()
+                                    .border_color(hsla(0., 0., 0., 0.))
+                                    .text_color(p.fg_secondary)
+                                    .hover(move |s| {
+                                        s.bg(p.surface.opacity(if p.is_dark { 0.45 } else { 0.65 }))
+                                            .text_color(p.fg)
+                                    })
+                                    .active(move |s| s.bg(p.surface_active))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.switch_view(view, cx);
                             }))
-                            .child(div().text_sm().child(title)),
-                    )
-                    .when_some(badge, |el, b| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(if is_active {
-                                    primary.opacity(0.14)
-                                } else {
-                                    secondary
-                                })
-                                .text_color(if is_active { primary } else { muted })
-                                .child(b),
-                        )
+                            .when(is_active, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(3.))
+                                        .h(px(16.))
+                                        .rounded_full()
+                                        .bg(p.accent)
+                                        .absolute()
+                                        .left(px(4.))
+                                        .with_animation(
+                                            SharedString::from(format!(
+                                                "nav-pill-{}",
+                                                self.view_transition_seq
+                                            )),
+                                            Animation::new(Duration::from_millis(200))
+                                                .with_easing(ease_out_quint()),
+                                            |pill, d| pill.opacity(d).h(px(6. + 10. * d)),
+                                        ),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .pl_1()
+                                    .child(
+                                        Icon::new(icon_name.clone()).size(px(15.)).text_color(
+                                            if is_active { p.accent } else { p.fg_muted },
+                                        ),
+                                    )
+                                    .child(div().text_sm().child(*title)),
+                            )
+                            .when_some(badge.clone(), |el, b| {
+                                let is_change = b.starts_with('+');
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .font_weight(if is_active || is_change {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .bg(if is_change {
+                                            p.warning.opacity(0.16)
+                                        } else if is_active {
+                                            p.accent_soft
+                                        } else {
+                                            p.canvas.opacity(0.85)
+                                        })
+                                        .text_color(if is_change {
+                                            p.warning
+                                        } else if is_active {
+                                            p.accent
+                                        } else {
+                                            p.fg_muted
+                                        })
+                                        .child(b),
+                                )
+                            })
                     })
+                    .collect();
+
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_3()
+                            .pb_0p5()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.fg_muted)
+                            .child(section_title),
+                    )
+                    .children(rows)
+                    .into_any_element()
             })
             .collect();
 
+        let (mode_label, mode_color) = if self.workspace.error.is_some() {
+            ("只读 · 请检查配置", p.danger)
+        } else if self.workspace.is_draft_mode {
+            ("仅草稿 · 未切线上", p.warning)
+        } else if self.busy {
+            ("正在应用规则…", p.accent)
+        } else if self.workspace.detached() {
+            ("独立规则 · 修改即生效", p.success)
+        } else {
+            ("正式模式 · 修改即生效", p.success)
+        };
+
         v_flex()
-            .w(px(224.))
+            .w(px(236.))
             .h_full()
             .flex_shrink_0()
-            .bg(sidebar_bg)
+            .bg(p.sidebar)
             .border_r_1()
-            .border_color(sidebar_border)
+            .border_color(p.border)
             .justify_between()
             .child(
                 v_flex()
                     .p_3()
-                    .gap_5()
+                    .gap_4()
+                    // Brand & Live Profile Card
                     .child(
                         v_flex()
-                            .gap_2()
+                            .p_2p5()
+                            .gap_2p5()
+                            .rounded_xl()
+                            .bg(p.surface.opacity(if p.is_dark { 0.55 } else { 0.85 }))
+                            .border_1()
+                            .border_color(p.border)
                             .child(
                                 h_flex()
-                                    .px_1p5()
-                                    .pt_1()
                                     .items_center()
                                     .gap_2p5()
                                     .child(
-                                        img(self.app_icon.clone())
-                                            .w(px(36.))
-                                            .h(px(36.))
-                                            .rounded_lg()
-                                            .flex_shrink_0(),
+                                        div()
+                                            .p_0p5()
+                                            .rounded_xl()
+                                            .bg(p.surface)
+                                            .shadow(p.subtle_shadows())
+                                            .flex_shrink_0()
+                                            .child(
+                                                img(self.app_icon.clone())
+                                                    .w(px(34.))
+                                                    .h(px(34.))
+                                                    .rounded_lg(),
+                                            ),
                                     )
                                     .child(
                                         v_flex()
@@ -609,111 +1248,92 @@ impl SurgePilotApp {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(sidebar_fg)
+                                                    .text_color(p.fg)
                                                     .child("Surge Pilot"),
                                             )
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1p5()
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.fg_muted)
+                                                    .truncate()
                                                     .child(
-                                                        div()
-                                                            .w(px(6.))
-                                                            .h(px(6.))
-                                                            .rounded_full()
-                                                            .bg(success),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(muted)
-                                                            .truncate()
-                                                            .child(
-                                                                self.workspace
-                                                                    .active_profile_name
-                                                                    .clone(),
-                                                            ),
+                                                        self.workspace.active_profile_name.clone(),
                                                     ),
                                             ),
                                     ),
                             )
-                            .map(|el| {
-                                el.child(
-                                    h_flex()
-                                        .mx_1()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .rounded_lg()
-                                        .bg(warning.opacity(0.14))
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(warning))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(warning)
-                                                .child(if self.workspace.error.is_some() {
-                                                    "只读 · 请检查配置"
-                                                } else if self.workspace.is_draft_mode {
-                                                    "仅草稿 · 未切线上"
-                                                } else if self.busy {
-                                                    "正在应用…"
-                                                } else {
-                                                    if self.workspace.detached() {
-                                                        "独立规则 · 修改即生效"
-                                                    } else {
-                                                        "正式模式 · 修改即生效"
-                                                    }
-                                                }),
-                                        ),
-                                )
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
                             .child(
-                                div()
-                                    .px_3()
-                                    .pb_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(muted)
-                                    .child("功能导航"),
-                            )
-                            .children(nav_elements),
-                    ),
+                                h_flex()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .bg(mode_color.opacity(0.12))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(self.busy, |el| {
+                                        el.child(spinning_icon("sb-busy-spin", px(11.), mode_color))
+                                    })
+                                    .when(!self.busy, |el| {
+                                        el.child(breathing_dot("sb-mode-dot", px(6.), mode_color))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(mode_color)
+                                            .truncate()
+                                            .child(mode_label),
+                                    ),
+                            ),
+                    )
+                    // Grouped Navigation
+                    .child(v_flex().gap_3p5().children(nav_sections)),
             )
+            // Sidebar Footer
             .child(
                 h_flex()
                     .p_3()
                     .justify_between()
                     .items_center()
                     .border_t_1()
-                    .border_color(sidebar_border)
+                    .border_color(p.border)
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
                             .child(if self.surge_cli_ready {
-                                "surge-cli 已连接"
+                                breathing_dot("sb-cli-dot", px(5.), p.success).into_any_element()
                             } else {
-                                "离线模式"
-                            }),
+                                color_dot(p.fg_muted.opacity(0.5), px(6.)).into_any_element()
+                            })
+                            .child(div().text_xs().text_color(p.fg_muted).child(
+                                if self.surge_cli_ready {
+                                    "surge-cli 已连接"
+                                } else {
+                                    "离线模式"
+                                },
+                            )),
                     )
                     .child(
                         h_flex()
                             .id("sb-toggle-theme")
-                            .px_2()
-                            .py_1p5()
+                            .px_2p5()
+                            .py_1()
                             .rounded_lg()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.surface)
                             .items_center()
                             .gap_1()
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(muted)
-                            .hover(move |s| s.bg(sidebar_accent).text_color(sidebar_fg))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.fg_secondary)
+                            .hover(move |s| {
+                                s.bg(p.surface_hover)
+                                    .text_color(p.fg)
+                                    .border_color(p.accent.opacity(0.5))
+                            })
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)),
                             )
@@ -723,7 +1343,8 @@ impl SurgePilotApp {
                                 } else {
                                     IconName::Moon
                                 })
-                                .size(px(14.)),
+                                .size(px(13.))
+                                .text_color(if self.is_dark { p.warning } else { p.accent }),
                             )
                             .child(if self.is_dark { "浅色" } else { "深色" }),
                     ),
@@ -731,42 +1352,36 @@ impl SurgePilotApp {
     }
 
     // -------------------------------------------------------------------------
-    // Top Toolbar
+    // Top Toolbar with Prominent "+ 新增规则" Primary CTA
     // -------------------------------------------------------------------------
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let primary = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
-        let primary_hover = cx.theme().primary_hover;
-
+    fn render_toolbar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let undo_len = if self.active_view == ActiveView::Dns {
             self.dns.history.len()
         } else {
             self.workspace.history.len()
         };
 
-        let (title, subtitle) = match self.active_view {
-            ActiveView::Dns => (
-                "DNS 与 Host",
-                "本地记录独立保存 · 远程映射由 Surge 同步".to_string(),
-            ),
+        let (icon_name, title, subtitle) = match self.active_view {
             ActiveView::Routes => (
+                IconName::Network,
                 "我的路由",
                 format!(
-                    "{} 条可编辑规则 · 选组修改规则，可撤销",
+                    "{} 条个人专属规则 · 支持搜线上规则集命中与三步新建规则",
                     self.workspace.rules.len()
                 ),
             ),
+            ActiveView::Dns => (
+                IconName::HardDrive,
+                "DNS 与 Host",
+                "本地记录独立保存 · 远程映射由 Surge 同步".to_string(),
+            ),
             ActiveView::LiveTraffic => (
+                IconName::Globe,
                 "实时流量（按 App 聚合）",
-                "查看此刻联网的 App 与域名，零打字直接归入策略组".to_string(),
+                "查看此刻联网的 App 与域名，零打字一键归入策略组".to_string(),
             ),
             ActiveView::Subscriptions => (
+                IconName::RefreshCw,
                 "机场与订阅管理",
                 format!(
                     "管理「{}」引用的机场节点订阅与外部规则集",
@@ -774,18 +1389,23 @@ impl SurgePilotApp {
                 ),
             ),
             ActiveView::Groups => (
+                IconName::LayoutDashboard,
                 "策略组与延迟测试",
                 "查看每个策略组当前选中节点，并支持调用 Surge 实时测速".to_string(),
             ),
             ActiveView::Diagnostics => (
+                IconName::Inspector,
                 "路由诊断",
-                "输入任意域名或网址，查看 Surge 真实命中的规则、策略组和落地节点".to_string(),
+                "输入任意域名或网址，查看 Surge 真实命中的规则、规则集、子规则与落地节点"
+                    .to_string(),
             ),
             ActiveView::ChangesAndBackups => (
-                "本次变更与备份",
-                "修改切线上前先看 Diff 影响范围，随时创建或查阅配置快照备份".to_string(),
+                IconName::GalleryVerticalEnd,
+                "变更与备份",
+                "查看会话 Diff 影响范围，随时创建或查阅配置快照备份".to_string(),
             ),
             ActiveView::FinalConfig => (
+                IconName::FileText,
                 "最终配置",
                 if self.show_private_links {
                     "展开引用并合并本地模块规则后的完整配置 · 正在显示私有链接与凭据".to_string()
@@ -802,96 +1422,193 @@ impl SurgePilotApp {
             .py_3p5()
             .justify_between()
             .items_center()
-            .bg(bg)
+            .bg(p.surface)
             .border_b_1()
-            .border_color(border)
+            .border_color(p.border)
             .child(
-                v_flex()
-                    .gap_0p5()
+                h_flex()
+                    .items_center()
+                    .gap_3()
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(title),
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_xl()
+                            .bg(p.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(Icon::new(icon_name).size(px(17.)).text_color(p.accent)),
                     )
-                    .child(div().text_xs().text_color(muted).child(subtitle)),
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.fg)
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(p.fg_muted).child(subtitle)),
+                    ),
             )
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
+                    .when(self.active_view == ActiveView::Routes, |el| {
+                        let open = self.composer_open;
+                        el.child(
+                            h_flex()
+                                .id("tb-new-rule")
+                                .px_3p5()
+                                .py_1p5()
+                                .rounded_xl()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .when(!open, |el| {
+                                    el.bg(p.primary_gradient())
+                                        .text_color(p.accent_fg)
+                                        .shadow(p.accent_shadows())
+                                        .hover(move |s| s.bg(p.primary_gradient_hover()))
+                                })
+                                .when(open, |el| {
+                                    el.bg(p.accent_soft)
+                                        .border_1()
+                                        .border_color(p.accent.opacity(0.45))
+                                        .text_color(p.accent)
+                                        .hover(move |s| s.bg(p.accent.opacity(0.18)))
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.composer_open {
+                                        this.composer_open = false;
+                                        this.composer_error = None;
+                                        cx.notify();
+                                    } else {
+                                        this.open_composer(window, cx);
+                                    }
+                                }))
+                                .child(
+                                    Icon::new(if open {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::Plus
+                                    })
+                                    .size(px(13.))
+                                    .text_color(if open {
+                                        p.accent
+                                    } else {
+                                        p.accent_fg
+                                    }),
+                                )
+                                .child(if open {
+                                    "收起新增面板"
+                                } else {
+                                    "新增规则"
+                                }),
+                        )
+                    })
                     .when(self.active_view == ActiveView::LiveTraffic, |el| {
                         el.child(
                             h_flex()
                                 .id("tb-refresh-traffic")
                                 .px_3()
                                 .py_1p5()
-                                .rounded_lg()
+                                .rounded_xl()
                                 .border_1()
-                                .border_color(border)
-                                .bg(bg)
+                                .border_color(p.border_strong)
+                                .bg(p.surface)
                                 .items_center()
                                 .gap_1p5()
                                 .text_xs()
-                                .text_color(fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(secondary_hover).border_color(primary))
+                                .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_live_traffic(cx);
                                 }))
-                                .child(Icon::new(IconName::Replace).size(px(13.)))
-                                .child("刷新实时请求"),
+                                .when(self.traffic_loading, |el| {
+                                    el.child(spinning_icon("tb-lt-spin", px(13.), p.accent))
+                                })
+                                .when(!self.traffic_loading, |el| {
+                                    el.child(
+                                        Icon::new(IconName::RefreshCw)
+                                            .size(px(13.))
+                                            .text_color(p.accent),
+                                    )
+                                })
+                                .child(if self.traffic_loading {
+                                    "拉取中…"
+                                } else {
+                                    "刷新实时请求"
+                                }),
                         )
                     })
                     .when(self.active_view == ActiveView::Subscriptions, |el| {
                         el.child(
                             h_flex()
                                 .id("tb-update-ext")
-                                .px_3()
+                                .px_3p5()
                                 .py_1p5()
-                                .rounded_lg()
-                                .bg(primary)
-                                .text_color(primary_fg)
+                                .rounded_xl()
+                                .bg(p.primary_gradient())
+                                .text_color(p.accent_fg)
+                                .shadow(p.accent_shadows())
                                 .items_center()
                                 .gap_1p5()
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(primary_hover))
+                                .hover(move |s| s.bg(p.primary_gradient_hover()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_external_resources(cx);
                                 }))
-                                .child(
-                                    Icon::new(IconName::Replace)
-                                        .size(px(13.))
-                                        .text_color(primary_fg),
-                                )
-                                .child("更新全部外部资源"),
+                                .when(self.ext_loading, |el| {
+                                    el.child(spinning_icon("tb-ext-spin", px(13.), p.accent_fg))
+                                })
+                                .when(!self.ext_loading, |el| {
+                                    el.child(
+                                        Icon::new(IconName::RefreshCw)
+                                            .size(px(13.))
+                                            .text_color(p.accent_fg),
+                                    )
+                                })
+                                .child(if self.ext_loading {
+                                    "更新中…"
+                                } else {
+                                    "更新全部外部资源"
+                                }),
                         )
                     })
                     .when(self.active_view == ActiveView::ChangesAndBackups, |el| {
                         el.child(
                             h_flex()
                                 .id("tb-new-backup")
-                                .px_3()
+                                .px_3p5()
                                 .py_1p5()
-                                .rounded_lg()
-                                .bg(primary)
-                                .text_color(primary_fg)
+                                .rounded_xl()
+                                .bg(p.primary_gradient())
+                                .text_color(p.accent_fg)
+                                .shadow(p.accent_shadows())
                                 .items_center()
                                 .gap_1p5()
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(primary_hover))
+                                .hover(move |s| s.bg(p.primary_gradient_hover()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.create_backup_now(cx);
                                 }))
                                 .child(
                                     Icon::new(IconName::Check)
                                         .size(px(13.))
-                                        .text_color(primary_fg),
+                                        .text_color(p.accent_fg),
                                 )
                                 .child("立即创建备份"),
                         )
@@ -901,21 +1618,22 @@ impl SurgePilotApp {
                             .id("tb-undo")
                             .px_3()
                             .py_1p5()
-                            .rounded_lg()
+                            .rounded_xl()
                             .border_1()
-                            .border_color(border)
-                            .bg(secondary.opacity(0.6))
+                            .border_color(p.border_strong)
+                            .bg(p.surface_subtle)
                             .items_center()
                             .gap_1p5()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .when(undo_len > 0, |el| {
                                 el.cursor_pointer()
-                                    .text_color(fg)
-                                    .hover(move |s| s.bg(secondary_hover))
+                                    .text_color(p.fg)
+                                    .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
                                     .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
                             })
-                            .when(undo_len == 0, |el| el.opacity(0.4).text_color(muted))
-                            .child(Icon::new(IconName::Undo).size(px(13.)))
+                            .when(undo_len == 0, |el| el.opacity(0.42).text_color(p.fg_muted))
+                            .child(Icon::new(IconName::Undo2).size(px(13.)))
                             .child(if undo_len > 0 {
                                 format!("撤销 ({undo_len})")
                             } else {
@@ -926,2291 +1644,86 @@ impl SurgePilotApp {
     }
 
     // -------------------------------------------------------------------------
-    // View 1: Routes (with inline Policy Group filter bar + real scrollbar!)
+    // Floating Animated Toast Notification
     // -------------------------------------------------------------------------
-    fn render_routes_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
-        let primary_hover = cx.theme().primary_hover;
-        let success = cx.theme().success;
-
-        let raw_query = self.search_input.read(cx).value().trim().to_string();
-        let clean_query = normalize_input(&raw_query, self.new_rule_type);
-        let current_override = self
-            .workspace
-            .find_active_override(&clean_query, self.new_rule_type)
-            .cloned();
-
-        // Segmented control for RuleType
-        let type_segments: Vec<_> = [
-            RuleType::DomainSuffix,
-            RuleType::Domain,
-            RuleType::DomainKeyword,
-            RuleType::ProcessName,
-        ]
-        .into_iter()
-        .map(|rt| {
-            let active = self.new_rule_type == rt;
-            div()
-                .id(SharedString::from(format!("seg-{}", rt.as_surge_keyword())))
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .cursor_pointer()
-                .when(active, |el| {
-                    el.bg(bg)
-                        .text_color(fg)
-                        .font_weight(FontWeight::MEDIUM)
-                        .shadow_sm()
-                })
-                .when(!active, |el| {
-                    el.text_color(muted)
-                        .hover(move |s| s.text_color(fg).bg(bg.opacity(0.5)))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.new_rule_type = rt;
-                    cx.notify();
-                }))
-                .child(rt.short_label())
-        })
-        .collect();
-
-        // Service Bundles Strip
-        let bundle_chips: Vec<_> = SERVICE_BUNDLES
-            .iter()
-            .map(|b| {
-                let active = self.selected_bundle_id == Some(b.id);
-                let bid = b.id;
-                div()
-                    .id(SharedString::from(format!("bundle-{bid}")))
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(active, |el| {
-                        el.bg(primary)
-                            .border_color(primary)
-                            .text_color(primary_fg)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!active, |el| {
-                        el.bg(secondary.opacity(0.5))
-                            .border_color(border)
-                            .text_color(muted)
-                            .hover(move |s| {
-                                s.bg(secondary_hover).text_color(fg).border_color(primary)
-                            })
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_bundle_id = if this.selected_bundle_id == Some(bid) {
-                            None
-                        } else {
-                            Some(bid)
-                        };
-                        cx.notify();
-                    }))
-                    .child(b.name)
-            })
-            .collect();
-
-        let bundle_drawer = self.selected_bundle_id.and_then(|bid| {
-            let bundle = SERVICE_BUNDLES.iter().find(|b| b.id == bid)?;
-            let pills: Vec<_> = self
-                .workspace
-                .groups
-                .iter()
-                .map(|g| {
-                    let gid = g.id.clone();
-                    div()
-                        .id(SharedString::from(format!("b-assign-{bid}-{}", g.id)))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .text_xs()
-                        .text_color(fg)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(primary).border_color(primary).text_color(primary_fg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_bundle(bid, gid.clone(), cx);
-                        }))
-                        .child(g.label.clone())
-                })
-                .collect();
-
-            Some(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_3p5()
-                    .gap_2p5()
-                    .rounded_xl()
-                    .bg(secondary.opacity(0.45))
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg)
-                                            .child(format!("一键归类：{}", bundle.name)),
-                                    )
-                                    .child(div().text_xs().text_color(muted).child(format!(
-                                        "包含 {} 条规则：{}",
-                                        bundle.rules.len(),
-                                        bundle.desc
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .id("close-bundle")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(secondary_hover).text_color(fg))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.selected_bundle_id = None;
-                                        cx.notify();
-                                    }))
-                                    .child("收起"),
-                            ),
-                    )
-                    .child(h_flex().flex_wrap().gap_1p5().children(pills)),
-            )
-        });
-
-        let query_for_test = clean_query.clone();
-        let last = self.diag_history.iter().find(|r| r.query == clean_query);
-        let live = last
-            .map(|r| format!("线上解析　{} → {}", r.policy_group, r.final_node))
-            .unwrap_or_else(|| "查看当前生效的策略与节点".into());
-        let lookup_card = if !clean_query.is_empty() {
-            let matched_group_id = current_override.as_ref().map(|r| r.group.clone());
-            let group_pills: Vec<_> = self
-                .workspace
-                .groups
-                .iter()
-                .map(|g| {
-                    let is_selected = matched_group_id.as_deref() == Some(g.id.as_str());
-                    let gid = g.id.clone();
-                    h_flex()
-                        .id(SharedString::from(format!("assign-{}", g.id)))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_lg()
-                        .border_1()
-                        .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .cursor_pointer()
-                        .when(is_selected, |el| {
-                            el.bg(primary)
-                                .border_color(primary)
-                                .text_color(primary_fg)
-                                .font_weight(FontWeight::MEDIUM)
-                                .hover(move |s| s.bg(primary_hover))
-                        })
-                        .when(!is_selected, |el| {
-                            el.bg(bg)
-                                .border_color(border)
-                                .text_color(fg)
-                                .hover(move |s| s.bg(secondary_hover).border_color(primary))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.assign_query_to_group(gid.clone(), cx);
-                        }))
-                        .child(g.label.clone())
-                        .when(is_selected && !g.selected_node.is_empty(), |el| {
-                            el.child(g.selected_node.clone())
-                        })
-                        .when(is_selected, |el| {
-                            el.child(
-                                Icon::new(IconName::Check)
-                                    .size(px(12.))
-                                    .text_color(primary_fg),
-                            )
-                        })
-                })
-                .collect();
-
-            Some(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_3p5()
-                    .gap_2p5()
-                    .rounded_xl()
-                    .bg(secondary.opacity(0.4))
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(clean_query.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(if current_override.is_some() {
-                                        success.opacity(0.15)
-                                    } else {
-                                        secondary
-                                    })
-                                    .text_color(if current_override.is_some() {
-                                        success
-                                    } else {
-                                        muted
-                                    })
-                                    .child(if let Some(ref r) = current_override {
-                                        format!(
-                                            "规则 · {} → {}",
-                                            r.value,
-                                            self.workspace.group_label(&r.group)
-                                        )
-                                    } else {
-                                        "尚无匹配 · 选组添加".to_string()
-                                    }),
-                            ),
-                    )
-                    .when(!self.new_rule_type.is_app(), |el| {
-                        el.child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .justify_between()
-                                .child(div().text_xs().text_color(muted).child(live))
-                                .child(
-                                    div()
-                                        .id("check-route")
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(primary)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.run_diagnostics_for(&query_for_test, cx)
-                                        }))
-                                        .child("查线上规则 ↵"),
-                                ),
-                        )
-                    })
-                    .child(h_flex().flex_wrap().gap_1p5().children(group_pills)),
-            )
-        } else {
-            None
-        };
-
-        // Inline Policy Group Filter Bar (moved from sidebar into the Routes page!)
-        let mut group_filter_pills: Vec<AnyElement> = Vec::new();
-        let all_sel = self.filter_group_id.is_none();
-        group_filter_pills.push(
-            div()
-                .id("rf-all")
-                .px_2p5()
-                .py_1()
-                .rounded_lg()
-                .border_1()
-                .text_xs()
-                .cursor_pointer()
-                .when(all_sel, |el| {
-                    el.bg(primary)
-                        .border_color(primary)
-                        .text_color(primary_fg)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!all_sel, |el| {
-                    el.bg(bg)
-                        .border_color(border)
-                        .text_color(muted)
-                        .hover(move |s| s.bg(secondary_hover).text_color(fg))
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.filter_group_id = None;
-                    cx.notify();
-                }))
-                .child(format!("全部 ({})", self.workspace.rules.len()))
-                .into_any_element(),
-        );
-
-        for (idx, g) in self.workspace.groups.iter().enumerate() {
-            let cnt = self
-                .workspace
-                .rules
-                .iter()
-                .filter(|r| r.group == g.id)
-                .count();
-            let sel = self.filter_group_id.as_deref() == Some(g.id.as_str());
-            let gid = g.id.clone();
-            group_filter_pills.push(
-                div()
-                    .id(SharedString::from(format!("rf-grp-{idx}")))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_lg()
-                    .border_1()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(sel, |el| {
-                        el.bg(primary)
-                            .border_color(primary)
-                            .text_color(primary_fg)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!sel, |el| {
-                        el.bg(bg)
-                            .border_color(border)
-                            .text_color(if cnt > 0 { fg } else { muted })
-                            .hover(move |s| s.bg(secondary_hover).border_color(primary))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter_group_id =
-                            if this.filter_group_id.as_deref() == Some(gid.as_str()) {
-                                None
-                            } else {
-                                Some(gid.clone())
-                            };
-                        cx.notify();
-                    }))
-                    .child(format!("{} ({cnt})", g.label))
-                    .into_any_element(),
-            );
+    fn render_toast(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.toast_visible {
+            return None;
         }
-
-        let q_lower = if clean_query.is_empty() {
-            raw_query.to_lowercase()
+        let col = if self.status_is_error {
+            p.danger
         } else {
-            clean_query.to_lowercase()
+            p.success
         };
-        let filtered_rules: Vec<&OverrideRule> = self
-            .workspace
-            .rules
-            .iter()
-            .filter(|r| {
-                if let Some(ref gid) = self.filter_group_id {
-                    if r.group != *gid {
-                        return false;
-                    }
-                }
-                match self.kind_filter {
-                    RuleKindFilter::AppsOnly if !r.rule_type.is_app() => return false,
-                    RuleKindFilter::DomainsOnly if r.rule_type.is_app() => return false,
-                    _ => {}
-                }
-                if !q_lower.is_empty() {
-                    let hay = format!("{} {} {}", r.value, r.group, r.note).to_lowercase();
-                    if !hay.contains(&q_lower)
-                        && current_override.as_ref().map(|x| x.id) != Some(r.id)
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        let filtered_count = filtered_rules.len();
-        let rules_body: Vec<AnyElement> = if filtered_rules.is_empty() {
-            vec![
-                v_flex()
-                    .py_10()
-                    .px_6()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fg)
-                            .child("当前筛选条件下暂无规则"),
-                    )
-                    .into_any_element(),
-            ]
+        let icon = if self.status_is_error {
+            IconName::CircleAlert
         } else {
-            filtered_rules
-                .into_iter()
-                .map(|r| self.render_rule_row(r, cx).into_any_element())
-                .collect()
+            IconName::CircleCheck
         };
-
-        let kind_pills: Vec<_> = [
-            (RuleKindFilter::All, "全部"),
-            (RuleKindFilter::AppsOnly, "仅 App"),
-            (RuleKindFilter::DomainsOnly, "仅域名"),
-        ]
-        .into_iter()
-        .map(|(kf, label)| {
-            let active = self.kind_filter == kf;
+        Some(
             div()
-                .id(SharedString::from(format!("kf-{label}")))
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .text_xs()
-                .cursor_pointer()
-                .when(active, |el| {
-                    el.bg(bg)
-                        .text_color(fg)
-                        .font_weight(FontWeight::MEDIUM)
-                        .shadow_sm()
-                })
-                .when(!active, |el| {
-                    el.text_color(muted).hover(move |s| s.text_color(fg))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.kind_filter = kf;
-                    cx.notify();
-                }))
-                .child(label)
-        })
-        .collect();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_6()
-                    .gap_4()
-                    // Spotlight Card
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .p_4()
-                            .gap_3()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg)
-                            .shadow_sm()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2p5()
-                                    .items_center()
-                                    .child(div().flex_1().child(Input::new(&self.search_input)))
-                                    .when(!raw_query.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .id("reset-search")
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .text_color(primary)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.filter_group_id = None;
-                                                    this.kind_filter = RuleKindFilter::All;
-                                                    this.selected_bundle_id = None;
-                                                    this.new_rule_type = RuleType::DomainSuffix;
-                                                    this.search_input.update(cx, |input, cx| {
-                                                        input.set_value("", window, cx)
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child("清空"),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .p_0p5()
-                                            .gap_0p5()
-                                            .rounded_lg()
-                                            .bg(secondary)
-                                            .children(type_segments),
-                                    ),
-                            )
-                            .when(raw_query.is_empty(), |el| {
-                                el.child(
-                                    h_flex()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("服务包一键配:"),
-                                        )
-                                        .children(bundle_chips),
-                                )
-                            })
-                            .when(raw_query.is_empty(), |el| el.children(bundle_drawer))
-                            .when(!raw_query.is_empty() && clean_query.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("仅搜索 · 请输入有效域名或切换到进程模式"),
-                                )
-                            })
-                            .children(lookup_card),
-                    )
-                    // Inline Filter Bar + Rules List Card
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg)
-                            .overflow_hidden()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .px_4()
-                                    .py_3()
-                                    .gap_2p5()
-                                    .border_b_1()
-                                    .border_color(border)
-                                    .bg(secondary.opacity(0.3))
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(fg)
-                                                            .child("路由规则列表"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .px_2()
-                                                            .py_0p5()
-                                                            .rounded_full()
-                                                            .bg(secondary)
-                                                            .text_color(muted)
-                                                            .child(format!("{filtered_count} 条")),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .p_0p5()
-                                                    .gap_0p5()
-                                                    .rounded_lg()
-                                                    .bg(secondary)
-                                                    .children(kind_pills),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex().flex_wrap().gap_1p5().children(group_filter_pills),
-                                    ),
-                            )
-                            .children(rules_body),
-                    ),
-            )
-    }
-
-    fn render_rule_row(&self, rule: &OverrideRule, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let list_hover = cx.theme().list_hover;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
-        let primary_hover = cx.theme().primary_hover;
-        let success = cx.theme().success;
-        let danger = cx.theme().danger;
-
-        let rid = rule.id;
-        let is_editing = self.editing_rule_id == Some(rid);
-        let current_group_label = self.workspace.group_label(&rule.group);
-
-        let picker = if is_editing {
-            let group_buttons: Vec<_> = self
-                .workspace
-                .groups
-                .iter()
-                .map(|g| {
-                    let active = rule.group == g.id;
-                    let gid = g.id.clone();
+                .absolute()
+                .bottom(px(44.))
+                .right(px(24.))
+                .max_w(px(460.))
+                .child(animated_toast(
+                    SharedString::from(format!("toast-{}", self.toast_seq)),
                     h_flex()
-                        .id(SharedString::from(format!("pick-{rid}-{}", g.id)))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_lg()
-                        .border_1()
-                        .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .cursor_pointer()
-                        .when(active, |el| {
-                            el.bg(primary)
-                                .border_color(primary)
-                                .text_color(primary_fg)
-                                .font_weight(FontWeight::MEDIUM)
-                                .hover(move |s| s.bg(primary_hover))
-                        })
-                        .when(!active, |el| {
-                            el.bg(bg)
-                                .border_color(border)
-                                .text_color(fg)
-                                .hover(move |s| s.bg(secondary_hover).border_color(primary))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.move_rule(rid, gid.clone(), cx);
-                        }))
-                        .child(g.label.clone())
-                })
-                .collect();
-
-            Some(
-                h_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_4()
-                    .py_3()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .bg(secondary.opacity(0.35))
-                    .border_t_1()
-                    .border_color(border)
-                    .children(group_buttons),
-            )
-        } else {
-            None
-        };
-
-        v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(border)
-            .when(!rule.enabled, |el| el.opacity(0.45))
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_2p5()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .hover(move |s| s.bg(list_hover.opacity(0.6)))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2p5()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("toggle-{rid}")))
-                                    .w(px(20.))
-                                    .h(px(20.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .hover(move |s| s.bg(secondary_hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_rule(rid, cx);
-                                    }))
-                                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(
-                                        if rule.enabled {
-                                            success
-                                        } else {
-                                            muted.opacity(0.4)
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(secondary.opacity(0.6))
-                                    .text_color(fg)
-                                    .flex_shrink_0()
-                                    .child(rule.rule_type.badge_label()),
-                            )
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(fg)
-                                            .truncate()
-                                            .child(rule.value.clone()),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .truncate()
-                                                    .child(rule.note.clone()),
-                                            )
-                                            .when(!rule.extra_flags.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .px_1p5()
-                                                        .rounded_sm()
-                                                        .bg(secondary.opacity(0.6))
-                                                        .text_color(muted)
-                                                        .child(rule.extra_flags.clone()),
-                                                )
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .child(
-                                h_flex()
-                                    .id(SharedString::from(format!("edit-grp-{rid}")))
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(if is_editing { primary } else { border })
-                                    .bg(if is_editing {
-                                        primary.opacity(0.12)
-                                    } else {
-                                        secondary.opacity(0.7)
-                                    })
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_editing { primary } else { fg })
-                                    .cursor_pointer()
-                                    .hover(move |s| s.border_color(primary).bg(secondary_hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.editing_rule_id = if this.editing_rule_id == Some(rid)
-                                        {
-                                            None
-                                        } else {
-                                            Some(rid)
-                                        };
-                                        cx.notify();
-                                    }))
-                                    .child(current_group_label)
-                                    .child(
-                                        Icon::new(if is_editing {
-                                            IconName::ChevronUp
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .size(px(12.)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("del-{rid}")))
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .rounded_md()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(muted)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(danger.opacity(0.12)).text_color(danger))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_rule(rid, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Close).size(px(13.))),
-                            ),
-                    ),
-            )
-            .children(picker)
-    }
-
-    // -------------------------------------------------------------------------
-    // View 2: Live Traffic (Fixed flex_shrink_0 + real scrollbar!)
-    // -------------------------------------------------------------------------
-    fn render_live_traffic_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
-        let success = cx.theme().success;
-
-        let quick_groups: Vec<PolicyGroup> = self
-            .workspace
-            .groups
-            .iter()
-            .filter(|g| g.id != "REJECT" && g.id != "DNS Relay")
-            .take(6)
-            .cloned()
-            .collect();
-
-        let cards: Vec<AnyElement> = if self.live_traffic.is_empty() {
-            vec![
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_10()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_sm().text_color(fg).child("暂无最近连接记录"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("点击右上角「刷新实时请求」从 Surge 拉取"),
-                    )
-                    .into_any_element(),
-            ]
-        } else {
-            self.live_traffic
-                .iter()
-                .enumerate()
-                .map(|(a_idx, app)| {
-                    let app_override = self
-                        .workspace
-                        .find_active_override(&app.process, RuleType::ProcessName)
-                        .cloned();
-
-                    let app_group_pills: Vec<_> = quick_groups
-                        .iter()
-                        .map(|g| {
-                            let is_active = app_override.as_ref().is_some_and(|r| r.group == g.id);
-                            let proc_name = app.process.clone();
-                            let gid = g.id.clone();
-                            div()
-                                .id(SharedString::from(format!("lt-app-{a_idx}-{}", g.id)))
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .border_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(is_active, |el| {
-                                    el.bg(primary)
-                                        .border_color(primary)
-                                        .text_color(primary_fg)
-                                        .font_weight(FontWeight::MEDIUM)
-                                })
-                                .when(!is_active, |el| {
-                                    el.bg(bg).border_color(border).text_color(muted).hover(
-                                        move |s| {
-                                            s.bg(secondary_hover)
-                                                .text_color(fg)
-                                                .border_color(primary)
-                                        },
-                                    )
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.assign_direct(
-                                        proc_name.clone(),
-                                        RuleType::ProcessName,
-                                        gid.clone(),
-                                        "实时流量一键归组".to_string(),
-                                        cx,
-                                    );
-                                }))
-                                .child(g.label.clone())
-                        })
-                        .collect();
-
-                    let host_rows: Vec<_> = app
-                        .hosts
-                        .iter()
-                        .enumerate()
-                        .map(|(h_idx, (host, hits))| {
-                            let host_override = self
-                                .workspace
-                                .find_active_override(host, RuleType::DomainSuffix)
-                                .cloned();
-
-                            let host_pills: Vec<_> = quick_groups
-                                .iter()
-                                .map(|g| {
-                                    let active =
-                                        host_override.as_ref().is_some_and(|r| r.group == g.id);
-                                    let h_val = host.clone();
-                                    let gid = g.id.clone();
-                                    let app_n = app.process.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "lt-h-{a_idx}-{h_idx}-{}",
-                                            g.id
-                                        )))
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .border_1()
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .when(active, |el| {
-                                            el.bg(primary)
-                                                .border_color(primary)
-                                                .text_color(primary_fg)
-                                                .font_weight(FontWeight::MEDIUM)
-                                        })
-                                        .when(!active, |el| {
-                                            el.bg(bg).border_color(border).text_color(muted).hover(
-                                                move |s| {
-                                                    s.bg(secondary_hover)
-                                                        .text_color(fg)
-                                                        .border_color(primary)
-                                                },
-                                            )
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.assign_direct(
-                                                h_val.clone(),
-                                                RuleType::DomainSuffix,
-                                                gid.clone(),
-                                                format!("来自 {app_n}"),
-                                                cx,
-                                            );
-                                        }))
-                                        .child(g.label.clone())
-                                })
-                                .collect();
-
-                            h_flex()
-                                .w_full()
-                                .flex_shrink_0()
-                                .px_4()
-                                .py_2()
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(fg)
-                                                .truncate()
-                                                .child(host.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .flex_shrink_0()
-                                                .child(format!("{hits} 次")),
-                                        )
-                                        .when_some(host_override, |el, r| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(success.opacity(0.14))
-                                                    .text_color(success)
-                                                    .flex_shrink_0()
-                                                    .child(format!("→ {}", r.group)),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
-                                        .children(host_pills),
-                                )
-                        })
-                        .collect();
-
-                    v_flex()
-                        .w_full()
-                        .flex_shrink_0()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .overflow_hidden()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .px_4()
-                                .py_3()
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .bg(secondary.opacity(0.35))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(fg)
-                                                .truncate()
-                                                .child(app.process.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(secondary)
-                                                .text_color(muted)
-                                                .flex_shrink_0()
-                                                .child(format!("{} 次请求", app.total_hits)),
-                                        )
-                                        .when_some(app_override, |el, r| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_full()
-                                                    .bg(success.opacity(0.15))
-                                                    .text_color(success)
-                                                    .flex_shrink_0()
-                                                    .child(format!("整 App → {}", r.group)),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
-                                        .child(div().text_xs().text_color(muted).child("整 App:"))
-                                        .children(app_group_pills),
-                                ),
-                        )
-                        .children(host_rows)
-                        .into_any_element()
-                })
-                .collect()
-        };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_6()
-                    .gap_4()
-                    .children(cards),
-            )
-    }
-
-    // -------------------------------------------------------------------------
-    // View 3: Airports & Subscriptions Management
-    // -------------------------------------------------------------------------
-    fn render_subscriptions_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let success = cx.theme().success;
-
-        let airports: Vec<&ExternalResource> = self
-            .external_resources
-            .iter()
-            .filter(|r| r.kind.contains("机场"))
-            .collect();
-        let rulesets: Vec<&ExternalResource> = self
-            .external_resources
-            .iter()
-            .filter(|r| !r.kind.contains("机场"))
-            .collect();
-
-        let render_res_card = |r: &ExternalResource| {
-            v_flex()
-                .w_full()
-                .flex_shrink_0()
-                .p_4()
-                .gap_2()
-                .rounded_xl()
-                .border_1()
-                .border_color(border)
-                .bg(bg)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .truncate()
-                                        .child(r.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(primary.opacity(0.12))
-                                        .text_color(primary)
-                                        .flex_shrink_0()
-                                        .child(r.kind.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(success.opacity(0.14))
-                                        .text_color(success)
-                                        .flex_shrink_0()
-                                        .child(r.status.clone()),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(muted).flex_shrink_0().child(
-                            if r.updated_at.is_empty() {
-                                r.location.clone()
-                            } else {
-                                format!("更新于 {}", r.updated_at)
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(secondary.opacity(0.45))
-                        .text_xs()
-                        .text_color(muted)
-                        .truncate()
-                        .child(r.url_masked.clone()),
-                )
-        };
-
-        let airport_cards: Vec<_> = airports.into_iter().map(render_res_card).collect();
-        let ruleset_cards: Vec<_> = rulesets.into_iter().map(render_res_card).collect();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_6()
-                    .gap_5()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(format!("机场订阅与节点源 ({})", airport_cards.len())),
-                            )
-                            .children(airport_cards),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(format!(
-                                        "外部规则集 RULE-SET ({})",
-                                        ruleset_cards.len()
-                                    )),
-                            )
-                            .children(ruleset_cards),
-                    ),
-            )
-    }
-
-    // -------------------------------------------------------------------------
-    // View 4: Policy Groups & Latency Test
-    // -------------------------------------------------------------------------
-    fn render_groups_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let success = cx.theme().success;
-
-        let cards: Vec<_> = self
-            .workspace
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(idx, g)| {
-                let rule_count = self
-                    .workspace
-                    .rules
-                    .iter()
-                    .filter(|r| r.enabled && r.group == g.id)
-                    .count();
-                let is_expanded = self.expanded_group_nodes.as_deref() == Some(g.id.as_str());
-                let latency_info = self.group_latency_results.get(&g.id).cloned();
-                let is_builtin = g.id == "DIRECT" || g.id == "REJECT";
-
-                let gid_filter = g.id.clone();
-                let gid_expand = g.id.clone();
-                let gid_test = g.id.clone();
-
-                let node_pills: Vec<_> = if is_expanded {
-                    g.options
-                        .iter()
-                        .take(30)
-                        .map(|opt| {
-                            let is_sel = *opt == g.selected_node;
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if is_sel { success } else { border })
-                                .bg(if is_sel { success.opacity(0.14) } else { bg })
-                                .text_xs()
-                                .text_color(if is_sel { success } else { fg })
-                                .child(opt.clone())
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_4()
-                    .gap_3()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(fg)
-                                                    .child(g.label.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_full()
-                                                    .bg(secondary)
-                                                    .text_color(muted)
-                                                    .child(g.kind.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .w(px(7.))
-                                                    .h(px(7.))
-                                                    .rounded_full()
-                                                    .bg(success),
-                                            )
-                                            .child(
-                                                div().text_xs().text_color(fg).child(g.subtitle()),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(!is_builtin && self.surge_cli_ready, |el| {
-                                        el.child(
-                                            h_flex()
-                                                .id(SharedString::from(format!("grp-test-{idx}")))
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_lg()
-                                                .border_1()
-                                                .border_color(border)
-                                                .bg(bg)
-                                                .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .text_color(fg)
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.bg(secondary_hover).border_color(primary)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.run_group_latency_test(
-                                                        gid_test.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(Icon::new(IconName::Replace).size(px(12.)))
-                                                .child("延迟测速"),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("grp-view-rules-{idx}")))
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_lg()
-                                            .border_1()
-                                            .border_color(border)
-                                            .bg(secondary.opacity(0.5))
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .cursor_pointer()
-                                            .hover(move |s| {
-                                                s.bg(secondary_hover).border_color(primary)
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.filter_group_id = Some(gid_filter.clone());
-                                                this.active_view = ActiveView::Routes;
-                                                cx.notify();
-                                            }))
-                                            .child(format!("查看 {rule_count} 条规则")),
-                                    )
-                                    .when(!g.options.is_empty(), |el| {
-                                        el.child(
-                                            h_flex()
-                                                .id(SharedString::from(format!("grp-nodes-{idx}")))
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_lg()
-                                                .border_1()
-                                                .border_color(border)
-                                                .bg(bg)
-                                                .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.bg(secondary_hover).text_color(fg)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.expanded_group_nodes =
-                                                        if this.expanded_group_nodes.as_deref()
-                                                            == Some(gid_expand.as_str())
-                                                        {
-                                                            None
-                                                        } else {
-                                                            Some(gid_expand.clone())
-                                                        };
-                                                    cx.notify();
-                                                }))
-                                                .child(format!("{} 节点", g.options.len()))
-                                                .child(
-                                                    Icon::new(if is_expanded {
-                                                        IconName::ChevronUp
-                                                    } else {
-                                                        IconName::ChevronDown
-                                                    })
-                                                    .size(px(12.)),
-                                                ),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .when_some(latency_info, |el, info| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .bg(success.opacity(0.12))
-                                .text_xs()
-                                .text_color(success)
-                                .child(info),
-                        )
-                    })
-                    .when(is_expanded, |el| {
-                        el.child(
-                            v_flex()
-                                .pt_2()
-                                .gap_2()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(h_flex().flex_wrap().gap_1p5().children(node_pills)),
-                        )
-                    })
-            })
-            .collect();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_6()
-                    .gap_3p5()
-                    .children(cards),
-            )
-    }
-
-    // -------------------------------------------------------------------------
-    // View 5: Dedicated Route Diagnostics
-    // -------------------------------------------------------------------------
-    fn render_diagnostics_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
-        let primary_hover = cx.theme().primary_hover;
-        let success = cx.theme().success;
-
-        let quick_domains = [
-            "github.com",
-            "claude.ai",
-            "chatgpt.com",
-            "youtube.com",
-            "huggingface.co",
-            "baidu.com",
-        ];
-
-        let quick_chips: Vec<_> = quick_domains
-            .into_iter()
-            .map(|d| {
-                div()
-                    .id(SharedString::from(format!("diag-q-{d}")))
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(border)
-                    .bg(secondary.opacity(0.45))
-                    .text_xs()
-                    .text_color(muted)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(secondary_hover).text_color(fg).border_color(primary))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.diag_input.update(cx, |inp, cx| {
-                            inp.set_value(d.to_string(), window, cx);
-                        });
-                        this.run_diagnostics_for(d, cx);
-                    }))
-                    .child(d)
-            })
-            .collect();
-
-        let history_cards: Vec<AnyElement> = if self.diag_history.is_empty() {
-            vec![
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_10()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .items_center()
-                    .gap_2()
-                    .child(Icon::new(IconName::Search).size(px(22.)).text_color(muted))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fg)
-                            .child("输入任意域名或点击上方示例开始路由诊断"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("实时调用 Surge 引擎返回：命中规则、来源、策略组和最终落地节点"),
-                    )
-                    .into_any_element(),
-            ]
-        } else {
-            self.diag_history
-                .iter()
-                .map(|exp| {
-                    v_flex()
-                        .w_full()
-                        .flex_shrink_0()
-                        .p_4()
-                        .gap_3()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(exp.query.clone()),
-                                )
-                                .child(
-                                    div().text_xs().text_color(muted).child(format!(
-                                        "{} · 耗时 {}",
-                                        exp.rule_source, exp.duration
-                                    )),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .p_3()
-                                .rounded_lg()
-                                .bg(secondary.opacity(0.4))
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(bg)
-                                        .border_1()
-                                        .border_color(border)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(exp.query.clone()),
-                                )
-                                .child(div().text_xs().text_color(muted).child("──命中──▶"))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(bg)
-                                        .border_1()
-                                        .border_color(border)
-                                        .child(exp.matched_rule.clone()),
-                                )
-                                .when(!exp.policy_group.is_empty(), |el| {
-                                    el.child(div().text_xs().text_color(muted).child("──策略组──▶"))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .bg(primary.opacity(0.14))
-                                                .text_color(primary)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(exp.policy_group.clone()),
-                                        )
-                                })
-                                .when(!exp.final_node.is_empty(), |el| {
-                                    el.child(
-                                        div().text_xs().text_color(muted).child("──落地节点──▶"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(success.opacity(0.15))
-                                            .text_color(success)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(exp.final_node.clone()),
-                                    )
-                                }),
-                        )
-                        .into_any_element()
-                })
-                .collect()
-        };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_6()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .p_4()
-                            .gap_3()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg)
-                            .shadow_sm()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2p5()
-                                    .items_center()
-                                    .child(div().flex_1().child(Input::new(&self.diag_input)))
-                                    .child(
-                                        h_flex()
-                                            .id("btn-run-diag")
-                                            .px_4()
-                                            .py_1p5()
-                                            .rounded_lg()
-                                            .bg(primary)
-                                            .text_color(primary_fg)
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(primary_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.run_diagnostics_from_input(cx);
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::Search)
-                                                    .size(px(13.))
-                                                    .text_color(primary_fg),
-                                            )
-                                            .child("立即诊断"),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .child(div().text_xs().text_color(muted).child("快速诊断:"))
-                                    .children(quick_chips),
-                            ),
-                    )
-                    .children(history_cards),
-            )
-    }
-
-    // -------------------------------------------------------------------------
-    // View 6: Change Diff Preview & Backup Center
-    // -------------------------------------------------------------------------
-    fn render_changes_and_backups_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let success = cx.theme().success;
-        let warning = cx.theme().warning;
-        let danger = cx.theme().danger;
-
-        let changes = self.workspace.compute_changes();
-
-        let change_rows: Vec<AnyElement> = if changes.is_empty() {
-            vec![
-                div()
-                    .p_6()
-                    .text_center()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("本次会话暂无规则变更。")
-                    .into_any_element(),
-            ]
-        } else {
-            changes
-                .iter()
-                .map(|c| {
-                    let (tag, color, desc) = match c {
-                        ChangeItem::Added { value, group } => {
-                            ("新增 +", success, format!("{value} → {group}"))
-                        }
-                        ChangeItem::Modified { value, from, to } => {
-                            ("改组 ~", warning, format!("{value}: {from} → {to}"))
-                        }
-                        ChangeItem::Removed { value, group } => {
-                            ("移除 -", danger, format!("{value} (原属 {group})"))
-                        }
-                        ChangeItem::Toggled { value, enabled } => (
-                            if *enabled { "启用" } else { "暂停" },
-                            primary,
-                            value.clone(),
-                        ),
-                    };
-                    h_flex()
-                        .w_full()
-                        .flex_shrink_0()
-                        .px_4()
+                        .id("toast-pill")
+                        .px_3p5()
                         .py_2p5()
+                        .rounded_xl()
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(col.opacity(0.35))
+                        .shadow(p.floating_shadows())
                         .items_center()
-                        .gap_3()
-                        .border_t_1()
-                        .border_color(border)
+                        .gap_2p5()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast_visible = false;
+                            cx.notify();
+                        }))
                         .child(
                             div()
-                                .text_xs()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(color.opacity(0.14))
-                                .text_color(color)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(tag),
-                        )
-                        .child(div().text_xs().text_color(fg).child(desc))
-                        .into_any_element()
-                })
-                .collect()
-        };
-
-        let backup_rows: Vec<_> = self
-            .backups
-            .iter()
-            .map(|b| {
-                h_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_4()
-                    .py_3()
-                    .justify_between()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child(b.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(b.path.display().to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(secondary)
-                            .text_color(muted)
-                            .child(format!("{} 个文件", b.file_count)),
-                    )
-            })
-            .collect();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p_6()
-                    .gap_5()
-                    // Change Diff Card
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg)
-                            .overflow_hidden()
-                            .child(
-                                h_flex()
-                                    .px_4()
-                                    .py_3()
-                                    .justify_between()
-                                    .items_center()
-                                    .bg(secondary.opacity(0.3))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(fg)
-                                                    .child("与启动时对比"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_full()
-                                                    .bg(secondary)
-                                                    .text_color(muted)
-                                                    .child(format!("{} 处变更", changes.len())),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .id("toggle-src-code")
-                                                    .px_2p5()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .bg(bg)
-                                                    .text_xs()
-                                                    .text_color(fg)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(secondary_hover))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.show_source_code =
-                                                            !this.show_source_code;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.show_source_code {
-                                                        "收起规则预览"
-                                                    } else {
-                                                        "展开规则预览"
-                                                    }),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .id("copy-rules-btn")
-                                                    .px_2p5()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .bg(bg)
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .text_xs()
-                                                    .text_color(fg)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(secondary_hover))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.copy_rules(cx);
-                                                    }))
-                                                    .child(Icon::new(IconName::Copy).size(px(12.)))
-                                                    .child("复制完整 [Rule]（含私有链接）"),
-                                            ),
-                                    ),
-                            )
-                            .children(change_rows)
-                            .when(self.show_source_code, |el| {
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .p_4()
-                                        .border_t_1()
-                                        .border_color(border)
-                                        .bg(secondary.opacity(0.4))
-                                        .text_xs()
-                                        .text_color(fg)
-                                        .child(self.workspace.render_rules(true)),
-                                )
-                            }),
-                    )
-                    // Backup Snapshots Card
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg)
-                            .overflow_hidden()
-                            .child(
-                                h_flex()
-                                    .px_4()
-                                    .py_3()
-                                    .justify_between()
-                                    .items_center()
-                                    .bg(secondary.opacity(0.3))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg)
-                                            .child(format!(
-                                                "配置快照备份 ({} 份)",
-                                                self.backups.len()
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("备份包含完整 Surge Profiles 目录，随时可还原"),
-                                    ),
-                            )
-                            .children(backup_rows),
-                    ),
-            )
-    }
-
-    // -------------------------------------------------------------------------
-    // View 7: Final Config (expanded includes + merged local module rules)
-    // -------------------------------------------------------------------------
-    fn render_final_config_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let secondary_hover = cx.theme().secondary_hover;
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
-        let primary_fg = cx.theme().primary_foreground;
-        let primary_hover = cx.theme().primary_hover;
-        let warning = cx.theme().warning;
-        let mono = cx.theme().mono_font_family.clone();
-
-        let config = self.workspace.render_final_config(!self.show_private_links);
-        let line_count = config.lines().count();
-        let section_count = config
-            .lines()
-            .filter(|l| l.starts_with('[') && l.ends_with(']'))
-            .count();
-
-        let header = h_flex()
-            .px_4()
-            .py_3()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .bg(secondary.opacity(0.3))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child("完整生效配置"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(secondary)
-                            .text_color(muted)
-                            .child(format!("{line_count} 行")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(secondary)
-                            .text_color(muted)
-                            .child(format!("{section_count} 个段")),
-                    )
-                    .when(self.workspace.is_draft_mode, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .px_2()
-                                .py_0p5()
+                                .w(px(24.))
+                                .h(px(24.))
                                 .rounded_full()
-                                .bg(warning.opacity(0.14))
-                                .text_color(warning)
-                                .child("草稿状态 · 含未应用修改"),
-                        )
-                    })
-                    .when(self.show_private_links, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(warning.opacity(0.14))
-                                .text_color(warning)
-                                .child("含私有链接与节点凭据，请勿分享"),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .id("toggle-private-links")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg)
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(fg)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(secondary_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_private_links = !this.show_private_links;
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(if self.show_private_links {
-                                    IconName::EyeOff
-                                } else {
-                                    IconName::Eye
-                                })
-                                .size(px(12.)),
-                            )
-                            .child(if self.show_private_links {
-                                "隐藏私有链接与凭据"
-                            } else {
-                                "显示私有链接与凭据"
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .id("copy-final-config")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(primary)
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(primary_fg)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(primary_hover))
-                            .on_click(cx.listener(|this, _, _, cx| this.copy_final_config(cx)))
-                            .child(
-                                Icon::new(IconName::Copy)
-                                    .size(px(12.))
-                                    .text_color(primary_fg),
-                            )
-                            .child("复制完整配置"),
-                    ),
-            );
-
-        let body: AnyElement = if config.is_empty() {
-            div()
-                .w_full()
-                .p_6()
-                .rounded_xl()
-                .border_1()
-                .border_color(border)
-                .bg(bg)
-                .text_center()
-                .text_sm()
-                .text_color(muted)
-                .child(
-                    self.workspace
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "当前没有可展示的最终配置".to_string()),
-                )
-                .into_any_element()
-        } else {
-            let rows: Vec<AnyElement> = config
-                .lines()
-                .enumerate()
-                .map(|(idx, line)| {
-                    let is_section = line.starts_with('[') && line.ends_with(']');
-                    let is_comment = line.trim_start().starts_with('#');
-                    let color = if is_section {
-                        primary
-                    } else if is_comment {
-                        muted
-                    } else {
-                        fg
-                    };
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(30.))
+                                .bg(col.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .flex_shrink_0()
-                                .text_right()
-                                .text_color(muted.opacity(0.55))
-                                .child(format!("{}", idx + 1)),
+                                .child(Icon::new(icon).size(px(14.)).text_color(col)),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_color(color)
-                                .when(is_section, |el| el.font_weight(FontWeight::SEMIBOLD))
-                                .child(line.to_string()),
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(self.status_message.clone()),
                         )
-                        .into_any_element()
-                })
-                .collect();
-
-            v_flex()
-                .w_full()
-                .rounded_xl()
-                .border_1()
-                .border_color(border)
-                .bg(bg)
-                .overflow_hidden()
-                .child(header)
-                .child(
-                    v_flex()
-                        .w_full()
-                        .p_4()
-                        .gap_0p5()
-                        .bg(secondary.opacity(0.35))
-                        .border_t_1()
-                        .border_color(border)
-                        .font_family(mono)
-                        .text_xs()
-                        .line_height(relative(1.65))
-                        .children(rows),
-                )
-                .into_any_element()
-        };
-
-        div()
-            .id("final-config-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(v_flex().w_full().flex_shrink_0().p_6().child(body))
+                        .child(
+                            Icon::new(IconName::Close)
+                                .size(px(12.))
+                                .text_color(p.fg_muted),
+                        ),
+                ))
+                .into_any_element(),
+        )
     }
 
     // -------------------------------------------------------------------------
-    // Bottom Status Bar
+    // Sleek Bottom Status Bar
     // -------------------------------------------------------------------------
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let muted = cx.theme().muted_foreground;
-        let success = cx.theme().success;
-        let danger = cx.theme().danger;
+    fn render_footer(&self, p: Palette) -> impl IntoElement {
+        let dot_col = if self.status_is_error {
+            p.danger
+        } else if self.busy {
+            p.accent
+        } else {
+            p.success
+        };
 
         h_flex()
             .w_full()
@@ -3220,49 +1733,42 @@ impl SurgePilotApp {
             .justify_between()
             .items_center()
             .border_t_1()
-            .border_color(border)
-            .bg(secondary.opacity(0.25))
+            .border_color(p.border)
+            .bg(p.surface)
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .w(px(7.))
-                            .h(px(7.))
-                            .rounded_full()
-                            .bg(if self.status_is_error {
-                                danger
-                            } else {
-                                success
-                            }),
-                    )
+                    .when(self.busy, |el| {
+                        el.child(spinning_icon("ft-busy-spin", px(12.), p.accent))
+                    })
+                    .when(!self.busy, |el| el.child(color_dot(dot_col, px(7.))))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(if self.status_is_error { danger } else { muted })
+                            .text_color(if self.status_is_error {
+                                p.danger
+                            } else {
+                                p.fg_muted
+                            })
                             .child(self.status_message.clone()),
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(if self.workspace.error.is_some() {
-                        "只读"
-                    } else if self.workspace.is_draft_mode {
-                        "仅草稿"
-                    } else {
-                        "正式 · 自动备份"
-                    }),
-            )
+            .child(div().text_xs().text_color(p.fg_muted).child(
+                if self.workspace.error.is_some() {
+                    "只读模式"
+                } else if self.workspace.is_draft_mode {
+                    "仅草稿"
+                } else {
+                    "正式模式 · 自动备份校验"
+                },
+            ))
     }
 }
 
 impl Render for SurgePilotApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
+        let p = Palette::for_mode(self.is_dark);
 
         let body: AnyElement = match self.active_view {
             ActiveView::Dns => self.render_dns(cx).into_any_element(),
@@ -3277,20 +1783,36 @@ impl Render for SurgePilotApp {
             ActiveView::FinalConfig => self.render_final_config_view(cx).into_any_element(),
         };
 
+        let animated_body = animated_view(
+            SharedString::from(format!("view-anim-{}", self.view_transition_seq)),
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(body),
+        );
+
+        let toast = self.render_toast(p, cx);
+
         h_flex()
             .size_full()
-            .bg(bg)
-            .text_color(fg)
-            .child(self.render_sidebar(cx))
+            .bg(p.canvas)
+            .text_color(p.fg)
+            .relative()
+            .child(self.render_sidebar(p, cx))
             .child(
                 v_flex()
                     .flex_1()
                     .h_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.render_toolbar(cx))
-                    .child(body)
-                    .child(self.render_footer(cx)),
+                    .bg(p.canvas)
+                    .child(self.render_toolbar(p, cx))
+                    .child(animated_body)
+                    .child(self.render_footer(p)),
             )
+            .children(toast)
     }
 }
