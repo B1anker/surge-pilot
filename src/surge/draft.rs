@@ -731,6 +731,27 @@ mod tests {
     }
 
     #[test]
+    fn staged_diff_against_saved_snapshot() {
+        let d = setup();
+        let mut w = load(&d);
+        let initial_saved = w.rules.clone();
+        w.upsert_rule("openai.com", RuleType::DomainSuffix, "AI", "AI");
+        assert_eq!(w.compute_changes_against(&initial_saved).len(), 1);
+        // Simulate publishing the first batch: saved snapshot advances.
+        let after_first_publish = w.rules.clone();
+        assert!(w.compute_changes_against(&after_first_publish).is_empty());
+        assert_eq!(w.compute_changes().len(), 1);
+        // Stage a second batch (toggle + group move).
+        w.toggle_rule(1);
+        let second_pending = w.compute_changes_against(&after_first_publish);
+        assert_eq!(second_pending.len(), 1);
+        assert!(matches!(
+            second_pending[0],
+            ChangeItem::Toggled { enabled: false, .. }
+        ));
+    }
+
+    #[test]
     fn concurrent() {
         let d = setup();
         let mut a = load(&d);
