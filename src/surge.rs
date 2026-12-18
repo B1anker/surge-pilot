@@ -188,6 +188,37 @@ fn mask_sensitive_url(raw: &str) -> String {
     "本地资源".into()
 }
 
+fn safe_ruleset_display_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains("://") {
+        let name = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed);
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    let url = url::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
+        return None;
+    }
+    let seg = url.path_segments()?.next_back()?.trim();
+    let lower = seg.to_ascii_lowercase();
+    if !(lower.ends_with(".list") || lower.ends_with(".txt") || lower.ends_with(".conf")) {
+        return None;
+    }
+    if seg.len() > 64
+        || !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return None;
+    }
+    Some(seg.to_string())
+}
+
 pub fn fetch_external_resources(active_profile_name: &str) -> Vec<ExternalResource> {
     let mut items = Vec::new();
 
@@ -280,7 +311,8 @@ pub fn fetch_external_resources(active_profile_name: &str) -> Vec<ExternalResour
                             r.updated_at = upd.trim().to_string();
                         } else if r.url_masked.is_empty() {
                             let masked = mask_sensitive_url(trimmed);
-                            r.title = masked.clone();
+                            r.title = safe_ruleset_display_name(trimmed)
+                                .unwrap_or_else(|| masked.clone());
                             r.url_masked = masked;
                         }
                     }
@@ -319,10 +351,30 @@ pub fn update_all_external_resources() -> Result<String, String> {
 pub struct RouteExplain {
     pub query: String,
     pub matched_rule: String,
+    pub ruleset_name: String,
+    pub matched_subrule: String,
     pub rule_source: String,
     pub policy_group: String,
     pub final_node: String,
     pub duration: String,
+}
+
+impl RouteExplain {
+    pub fn display_rule(&self) -> String {
+        if !self.ruleset_name.is_empty() {
+            format!("RULE-SET · {}", self.ruleset_name)
+        } else {
+            self.matched_rule.clone()
+        }
+    }
+
+    pub fn is_ruleset_match(&self) -> bool {
+        !self.ruleset_name.is_empty() || self.matched_rule.starts_with("RULE-SET,")
+    }
+
+    pub fn is_final_fallback(&self) -> bool {
+        self.matched_rule.starts_with("FINAL,")
+    }
 }
 
 pub fn explain_domain_via_cli(domain: &str) -> Result<RouteExplain, String> {
@@ -352,6 +404,8 @@ pub fn explain_domain_via_cli(domain: &str) -> Result<RouteExplain, String> {
 fn parse_explanation(stdout: &str, clean: &str) -> RouteExplain {
     let mut path = false;
     let mut matched_rule = String::new();
+    let mut ruleset_name = String::new();
+    let mut matched_subrule = String::new();
     let mut rule_source = String::new();
     let mut policy_group = String::new();
     let mut final_node = String::new();
@@ -360,11 +414,19 @@ fn parse_explanation(stdout: &str, clean: &str) -> RouteExplain {
     for line in stdout.lines() {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("Matched rule:") {
-            matched_rule = rest
-                .split("#!")
-                .next()
-                .unwrap_or(rest)
-                .trim()
+            let raw_rule = rest.split("#!").next().unwrap_or(rest).trim();
+            let raw_parts = split_surge_csv(raw_rule);
+            if raw_parts
+                .first()
+                .is_some_and(|k| k.eq_ignore_ascii_case("RULE-SET"))
+            {
+                if let Some(src) = raw_parts.get(1) {
+                    if let Some(name) = safe_ruleset_display_name(src) {
+                        ruleset_name = name;
+                    }
+                }
+            }
+            matched_rule = raw_rule
                 .split(',')
                 .map(|v| {
                     if v.contains("://") {
@@ -375,6 +437,35 @@ fn parse_explanation(stdout: &str, clean: &str) -> RouteExplain {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+        } else if let Some(rest) = l.strip_prefix("Matched in rule set:") {
+            let rest = rest.trim();
+            let (sub, in_part) = match rest.split_once(" (in ") {
+                Some((s, tail)) => (s.trim(), Some(tail.trim_end_matches(')').trim())),
+                None => (rest, None),
+            };
+            if !sub.is_empty() {
+                matched_subrule = sub.to_string();
+            }
+            if ruleset_name.is_empty() {
+                if let Some(src) = in_part.and_then(safe_ruleset_display_name) {
+                    ruleset_name = src;
+                }
+            }
+        } else if let Some(rest) = l.strip_prefix("Rule matched:") {
+            let rest = rest.trim();
+            if let Some(rs) = rest.strip_prefix("RULE-SET ") {
+                let name = rs.trim();
+                if !name.is_empty() && !name.contains("://") {
+                    ruleset_name = name.to_string();
+                }
+            }
+        } else if let Some(rest) = l.strip_prefix("Sub-rule matched:") {
+            if matched_subrule.is_empty() {
+                let sub = rest.split("(in ").next().unwrap_or(rest).trim();
+                if !sub.is_empty() {
+                    matched_subrule = sub.to_string();
+                }
+            }
         } else if let Some(rest) = l.strip_prefix("Rule source:") {
             rule_source = rest.trim().to_string();
         } else if let Some(rest) = l.strip_prefix("Final policy:") {
@@ -412,6 +503,8 @@ fn parse_explanation(stdout: &str, clean: &str) -> RouteExplain {
     RouteExplain {
         query: clean.to_string(),
         matched_rule,
+        ruleset_name,
+        matched_subrule,
         rule_source,
         policy_group,
         final_node,
@@ -589,6 +682,25 @@ fn extract_host(raw: &str) -> String {
     }
     host.to_string()
 }
+pub fn rule_has_flag(extra_flags: &str, flag: &str) -> bool {
+    extra_flags
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(flag))
+}
+
+pub fn set_rule_flag(extra_flags: &str, flag: &str, enabled: bool) -> String {
+    let mut parts: Vec<String> = extra_flags
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case(flag))
+        .map(str::to_string)
+        .collect();
+    if enabled {
+        parts.push(flag.to_string());
+    }
+    parts.join(",")
+}
+
 pub fn normalize_input(raw: &str, rule_type: RuleType) -> String {
     let t = raw.trim();
     if raw.chars().any(char::is_control) {
@@ -683,6 +795,10 @@ pub enum ChangeItem {
     Toggled {
         value: String,
         enabled: bool,
+    },
+    Updated {
+        value: String,
+        detail: String,
     },
 }
 
@@ -829,10 +945,34 @@ impl SurgeWorkspace {
                             from: old.group.clone(),
                             to: r.group.clone(),
                         });
-                    } else if old.enabled != r.enabled {
+                    }
+                    if old.enabled != r.enabled {
                         changes.push(ChangeItem::Toggled {
                             value: r.value.clone(),
                             enabled: r.enabled,
+                        });
+                    }
+                    if old.extra_flags != r.extra_flags || old.note != r.note {
+                        let mut details = Vec::new();
+                        if old.extra_flags != r.extra_flags {
+                            let from = if old.extra_flags.is_empty() {
+                                "无"
+                            } else {
+                                &old.extra_flags
+                            };
+                            let to = if r.extra_flags.is_empty() {
+                                "无"
+                            } else {
+                                &r.extra_flags
+                            };
+                            details.push(format!("参数 {from} → {to}"));
+                        }
+                        if old.note != r.note {
+                            details.push("备注已更新".to_string());
+                        }
+                        changes.push(ChangeItem::Updated {
+                            value: r.value.clone(),
+                            detail: details.join(" · "),
                         });
                     }
                 }
@@ -915,6 +1055,73 @@ impl SurgeWorkspace {
         self.push_history();
         self.upsert_rule_no_history(&clean, rule_type, group, note);
         clean
+    }
+
+    pub fn upsert_rule_with_options(
+        &mut self,
+        raw_value: &str,
+        rule_type: RuleType,
+        group: &str,
+        extra_flags: &str,
+        note: &str,
+    ) -> Result<String, String> {
+        let clean = normalize_input(raw_value, rule_type);
+        if clean.is_empty() {
+            return Err("请输入有效的域名、关键词或 App 路径".into());
+        }
+        let group = group.trim();
+        if group.is_empty() || group.contains([',', '#', '\n', '\r']) {
+            return Err("请选择目标策略组".into());
+        }
+        let note = note.trim();
+        if note.contains(['\n', '\r']) {
+            return Err("备注不能换行".into());
+        }
+        if extra_flags.contains(['\n', '\r', '#']) {
+            return Err("参数格式无效".into());
+        }
+        let flags = extra_flags
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.push_history();
+        if let Some(existing) = self.rules.iter_mut().find(|r| {
+            r.rule_type == rule_type && r.value.trim_matches('"').eq_ignore_ascii_case(&clean)
+        }) {
+            existing.group = group.to_string();
+            existing.enabled = true;
+            existing.extra_flags = flags;
+            if !note.is_empty() {
+                existing.note = note.to_string();
+            }
+            return Ok(clean);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let position = self.insertion_index(&clean, rule_type);
+        self.rules.insert(
+            position,
+            OverrideRule {
+                id,
+                rule_type,
+                value: clean.clone(),
+                group: group.to_string(),
+                extra_flags: flags,
+                enabled: true,
+                note: if note.is_empty() {
+                    if rule_type.is_app() {
+                        "App 快捷分流".to_string()
+                    } else {
+                        "域名快捷分流".to_string()
+                    }
+                } else {
+                    note.to_string()
+                },
+            },
+        );
+        Ok(clean)
     }
 
     fn upsert_rule_no_history(
@@ -1003,6 +1210,81 @@ impl SurgeWorkspace {
         Some(val)
     }
 
+    pub fn update_rule(
+        &mut self,
+        rule_id: u64,
+        rule_type: RuleType,
+        raw_value: &str,
+        group: &str,
+        extra_flags: &str,
+        note: &str,
+    ) -> Result<String, String> {
+        let clean = normalize_input(raw_value, rule_type);
+        if clean.is_empty() {
+            return Err("请输入有效的匹配值".into());
+        }
+        let group = group.trim();
+        if group.is_empty() || group.contains([',', '#', '\n', '\r']) {
+            return Err("请选择有效的策略组".into());
+        }
+        let note = note.trim();
+        if note.contains(['\n', '\r']) {
+            return Err("备注不能换行".into());
+        }
+        if extra_flags.contains(['\n', '\r', '#']) {
+            return Err("参数格式无效".into());
+        }
+        let flags = extra_flags
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if self.rules.iter().any(|r| {
+            r.id != rule_id
+                && r.rule_type == rule_type
+                && r.value
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case(clean.trim_matches('"'))
+        }) {
+            return Err("已存在相同的规则".into());
+        }
+        let index = self
+            .rules
+            .iter()
+            .position(|r| r.id == rule_id)
+            .ok_or_else(|| "规则不存在".to_string())?;
+        self.push_history();
+        let rule = &mut self.rules[index];
+        rule.rule_type = rule_type;
+        rule.value = clean.clone();
+        rule.group = group.to_string();
+        rule.extra_flags = flags;
+        rule.note = note.to_string();
+        Ok(clean)
+    }
+
+    pub fn update_rule_flag(
+        &mut self,
+        rule_id: u64,
+        flag: &str,
+        enabled: bool,
+    ) -> Result<Option<String>, String> {
+        let index = self
+            .rules
+            .iter()
+            .position(|r| r.id == rule_id)
+            .ok_or_else(|| "规则不存在".to_string())?;
+        let next = set_rule_flag(&self.rules[index].extra_flags, flag, enabled);
+        if next == self.rules[index].extra_flags {
+            return Ok(None);
+        }
+        self.push_history();
+        let rule = &mut self.rules[index];
+        rule.extra_flags = next;
+        Ok(Some(rule.value.clone()))
+    }
+
     pub fn group_label(&self, group_id: &str) -> String {
         self.groups
             .iter()
@@ -1070,7 +1352,7 @@ fn parse_sgmodule_rules(content: &str) -> Vec<OverrideRule> {
                 out.push(OverrideRule {
                     id,
                     rule_type: rt,
-                    value: parts[1].clone(),
+                    value: parts[1].trim_matches('"').to_string(),
                     group: parts[2].clone(),
                     extra_flags,
                     enabled: true,

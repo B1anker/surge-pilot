@@ -1,3 +1,4 @@
+mod apps;
 mod surge;
 mod ui;
 
@@ -39,7 +40,7 @@ fn main() {
         } else {
             "正式模式"
         };
-        let bounds = Bounds::centered(None, size(px(1140.), px(760.)), cx);
+        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {

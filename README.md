@@ -10,7 +10,9 @@ Apple Silicon Mac，需已安装 Surge。`brew install --cask b1anker/tap/surge-
 
 仅对当前的 AI - DNS Proxy 启用。启动时确认可编辑版本、模块状态、主配置校验以及有序规则的无损读回。检查失败进入只读模式，其他配置或已有独立 JSON 草稿保留草稿模式。启动不会发布任何改动。以侧栏状态为准。
 
-输入域名或 HTTP(S) 网址，回车解析线上策略。选组、移动、服务包、停用和删除都会立即应用。精确域名只影响该主机，域名后缀覆盖子域名。工具栏可撤销本次会话的操作，撤销同样写回 Surge。应用期间等待状态栏给出结果再继续操作或退出。
+输入域名或 HTTP(S) 网址，回车解析线上策略。选组、移动、服务包、停用和删除都会立即应用。精确域名只影响该主机，域名后缀覆盖子域名。每条规则行可直接切换 `extended-matching`（域名按 SNI/Host 兜底）或 `include-children`（App 同时匹配子进程），也可点「编辑」修改规则类型、匹配值、策略组、参数和备注；保存后走同一套备份、校验与撤销流程。
+
+切换到「App 进程」类型会扫描 `/Applications`、`/System/Applications` 和 `~/Applications` 下的 App，同时展示显示名、真实可执行进程名和 Bundle 路径；可一键填入 App 路径（`/Applications/Foo.app/`，推荐，覆盖 App 内 Helper）或仅填进程名。工具栏可撤销本次会话的操作，撤销同样写回 Surge。应用期间等待状态栏给出结果再继续操作或退出。
 
 主配置的规则只通过 surge-cli profile section set 修改 Rule 段，携带版本号。本地 SurgePilot.sgmodule 保持独立，更新后重载。停用的规则保存在原处的专用注释中。新增规则默认置于端口保护后，更具体的例外放在匹配的父规则之前。合并预览不用于安装，复制完整规则会包含私有链接。
 
@@ -35,3 +37,7 @@ AI - DNS Proxy.conf 的 [Rule] 段只保留 `#!include SurgePilot.dconf`。独�
 侧栏「最终配置」以只读方式展示展开本地引用后的完整配置。`[Rule]` 中本地模块 SurgePilot.sgmodule 的规则在前，随后是独立规则文件 SurgePilot.dconf（或主配置内联规则）；`[Host]` 的 `#!include SurgePilot-Host.dconf` 展开为本地 Host 文件；停用规则以注释保留。远程订阅与远程 Host 的 `#!include` 不联网抓取，保持原样。
 
 默认对链接的路径/参数与节点凭据打码，可用「显示私有链接与凭据」切换为原文，切换后页内会有提示。「复制完整配置」始终复制未打码全文，请勿分享。草稿模式下内容来自当前草稿，尚未写入 Surge。
+
+## 开发
+
+后台截图与自动化测试见 [docs/development.md](docs/development.md)，可用 `scripts/screenshot.sh` 离屏截图。

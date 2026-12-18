@@ -603,6 +603,134 @@ mod tests {
         );
     }
     #[test]
+    fn edits_rule_in_place_and_flags() {
+        let d = setup();
+        let mut w = load(&d);
+        let module_rule = w.rules[0].clone();
+        assert_eq!(module_rule.value, "github.com");
+        assert_eq!(module_rule.extra_flags, "");
+        w.update_rule(
+            module_rule.id,
+            RuleType::DomainSuffix,
+            "github.com",
+            "XFX",
+            "extended-matching",
+            "域名快捷分流",
+        )
+        .unwrap();
+        assert!(
+            w.render_rules(false)
+                .contains("DOMAIN-SUFFIX,github.com,XFX,extended-matching # 域名快捷分流")
+        );
+        assert_eq!(w.compute_changes().len(), 1);
+        assert!(matches!(w.compute_changes()[0], ChangeItem::Updated { .. }));
+        assert!(
+            w.update_rule(
+                module_rule.id,
+                RuleType::DomainSuffix,
+                "github.com",
+                "XFX",
+                "",
+                "备注###\n注入",
+            )
+            .is_err()
+        );
+        assert!(w.undo());
+        assert_eq!(w.rules[0], module_rule);
+    }
+
+    #[test]
+    fn rejects_duplicate_rule_edit() {
+        let d = setup();
+        let mut w = load(&d);
+        let id = w.rules[0].id;
+        w.upsert_rule("example.com", RuleType::DomainSuffix, "DIRECT", "");
+        assert!(
+            w.update_rule(id, RuleType::DomainSuffix, "example.com", "DIRECT", "", "")
+                .is_err()
+        );
+        assert_eq!(w.rules[0].value, "github.com");
+    }
+
+    #[test]
+    fn quoted_process_rule_round_trips_and_edits() {
+        let d = setup();
+        let main = "[Rule]\nPROCESS-NAME,\"/Applications/Google Chrome.app/\",AI,include-children\nFINAL,Proxy\n";
+        fs::write(d.path().join("AI.conf"), main).unwrap();
+        fs::remove_file(d.path().join("SurgePilot.sgmodule")).unwrap();
+        let mut w = load(&d);
+        assert_eq!(w.rules[0].value, "/Applications/Google Chrome.app/");
+        assert_eq!(w.rules[0].extra_flags, "include-children");
+        assert_eq!(w.render_rules(false), main);
+        w.update_rule(
+            w.rules[0].id,
+            RuleType::ProcessName,
+            "/Applications/Google Chrome.app/",
+            "AI",
+            "include-children",
+            "浏览器",
+        )
+        .unwrap();
+        assert!(w.render_rules(false).contains(
+            "PROCESS-NAME,\"/Applications/Google Chrome.app/\",AI,include-children # 浏览器"
+        ));
+    }
+
+    #[test]
+    fn toggles_flags_without_dropping_others() {
+        let d = setup();
+        let mut w = load(&d);
+        let id = w.rules[0].id;
+        w.update_rule(
+            id,
+            RuleType::DomainSuffix,
+            "github.com",
+            "XFX",
+            "no-resolve,extended-matching",
+            "note",
+        )
+        .unwrap();
+        w.update_rule_flag(id, "extended-matching", false).unwrap();
+        assert_eq!(w.rules[0].extra_flags, "no-resolve");
+        w.update_rule_flag(id, "extended-matching", true).unwrap();
+        assert_eq!(w.rules[0].extra_flags, "no-resolve,extended-matching");
+        assert!(rule_has_flag(&w.rules[0].extra_flags, "NO-RESOLVE"));
+        assert_eq!(
+            set_rule_flag("no-resolve,extended-matching", "extended-matching", true),
+            "no-resolve,extended-matching"
+        );
+    }
+
+    #[test]
+    fn edit_module_rule_round_trips_final_config() {
+        let d = final_setup();
+        let mut w = load(&d);
+        let id = w.rules[0].id;
+        w.update_rule(
+            id,
+            RuleType::DomainSuffix,
+            "github.com",
+            "XFX",
+            "extended-matching",
+            "域名快捷分流",
+        )
+        .unwrap();
+        assert!(
+            w.render_final_config(false)
+                .contains("DOMAIN-SUFFIX,github.com,XFX,extended-matching # 域名快捷分流")
+        );
+        w.save_draft_only().unwrap();
+        let mut w = load(&d);
+        assert_eq!(w.rules[0].extra_flags, "extended-matching");
+        assert!(
+            w.render_rules(false)
+                .contains("DOMAIN-SUFFIX,github.com,XFX,extended-matching")
+        );
+        w.toggle_rule(id);
+        assert_eq!(w.compute_changes().len(), 2);
+    }
+
+    #[test]
     fn concurrent() {
         let d = setup();
         let mut a = load(&d);
@@ -663,7 +791,10 @@ mod tests {
     #[test]
     fn cli() {
         let f = "Matched rule: FINAL,Proxy,dns-failed";
-        assert_eq!(parse_explanation(f, "x").policy_group, "Proxy");
+        let exp = parse_explanation(f, "x");
+        assert_eq!(exp.policy_group, "Proxy");
+        assert!(exp.is_final_fallback());
+        assert!(!exp.is_ruleset_match());
         assert_eq!(
             parse_explanation(
                 "Decision path:\n  小飞象 (手动选择策略组) -> HK\nFinal policy: HK",
@@ -671,6 +802,69 @@ mod tests {
             )
             .policy_group,
             "小飞象"
+        );
+        let china = parse_explanation(
+            "Matched rule: RULE-SET,https://testingcf.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ChinaMax/ChinaMax.list,DIRECT\n\
+Rule source: SurgePilot.dconf:123\n\
+Matched in rule set: IP-CIDR contains 110.242.74.102 (in https://testingcf.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ChinaMax/ChinaMax.list)\n\
+Final policy: DIRECT (DIRECT)\n\
+Duration: 2.45 ms\n\
+Notes:\n\
+  Sub-rule matched: IP-CIDR(in ChinaMax.list)\n\
+  Rule matched: RULE-SET ChinaMax.list",
+            "baidu.com",
+        );
+        assert!(china.is_ruleset_match());
+        assert!(!china.is_final_fallback());
+        assert_eq!(china.ruleset_name, "ChinaMax.list");
+        assert_eq!(china.matched_subrule, "IP-CIDR contains 110.242.74.102");
+        assert_eq!(china.display_rule(), "RULE-SET · ChinaMax.list");
+        assert_eq!(china.policy_group, "DIRECT");
+        assert_eq!(china.final_node, "DIRECT (DIRECT)");
+        assert_eq!(china.rule_source, "SurgePilot.dconf:123");
+
+        assert_eq!(
+            safe_ruleset_display_name(
+                "https://testingcf.jsdelivr.net/gh/blackmatrix7/ChinaMax.list"
+            )
+            .as_deref(),
+            Some("ChinaMax.list")
+        );
+        assert_eq!(
+            safe_ruleset_display_name("https://private.example.com/ChinaMax.list?token=secret"),
+            None
+        );
+        assert_eq!(
+            safe_ruleset_display_name("https://user:pw@private.example.com/ChinaMax.list"),
+            None
+        );
+    }
+
+    #[test]
+    fn upsert_rule_with_options_sets_flags_and_note() {
+        let d = setup();
+        let mut w = load(&d);
+        let clean = w
+            .upsert_rule_with_options(
+                "baidu.com",
+                RuleType::DomainSuffix,
+                "DIRECT",
+                "extended-matching",
+                "百度直连",
+            )
+            .unwrap();
+        assert_eq!(clean, "baidu.com");
+        let added = w
+            .rules
+            .iter()
+            .find(|r| r.value == "baidu.com")
+            .expect("rule inserted");
+        assert_eq!(added.group, "DIRECT");
+        assert_eq!(added.extra_flags, "extended-matching");
+        assert_eq!(added.note, "百度直连");
+        assert!(
+            w.upsert_rule_with_options("baidu.com", RuleType::DomainSuffix, "", "", "")
+                .is_err()
         );
     }
     #[test]
