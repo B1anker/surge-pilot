@@ -32,20 +32,16 @@ fn main() {
     }
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
+        ui::bind_keys(cx);
         let workspace = surge::SurgeWorkspace::load();
-        let mode = if workspace.error.is_some() {
-            "只读"
-        } else if workspace.is_draft_mode {
-            "草稿"
-        } else {
-            "正式模式"
-        };
-        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(980.), px(640.))),
             titlebar: Some(TitlebarOptions {
-                title: Some(format!("Surge Pilot · {mode}").into()),
-                ..Default::default()
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(15.), px(17.))),
             }),
             ..Default::default()
         };
@@ -53,5 +49,8 @@ fn main() {
             cx.new(|cx| SurgePilotApp::new(workspace, window, cx))
         })
         .detach_and_log_err(cx);
+        if std::env::var_os("GPUI_KIT_DRIVER").is_none() {
+            cx.activate(true);
+        }
     });
 }

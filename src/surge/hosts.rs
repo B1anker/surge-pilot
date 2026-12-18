@@ -1,5 +1,11 @@
 use super::*;
-use std::{collections::BTreeSet, io::Write, net::IpAddr, os::unix::fs::DirBuilderExt};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::Write,
+    net::IpAddr,
+    os::unix::fs::DirBuilderExt,
+    time::Instant,
+};
 type Res<T> = Result<T, String>;
 const FILE: &str = "SurgePilot-Host.dconf";
 const OFF: &str = "# pilot-off: ";
@@ -12,6 +18,7 @@ pub struct Entry {
     pub target: String,
     pub enabled: bool,
     pub remote: bool,
+    pub section: Option<String>,
 }
 impl Entry {
     pub fn protected(&self) -> bool {
@@ -24,12 +31,39 @@ pub struct Hosts {
     pub text: String,
     parent: Vec<u8>,
 }
+
+fn clean_section_header(line: &str) -> Option<String> {
+    let body = line.strip_prefix('#')?.trim();
+    if body.is_empty()
+        || body.starts_with("===")
+        || body.starts_with("---")
+        || body.starts_with("pilot-off:")
+        || body.starts_with('!')
+    {
+        return None;
+    }
+    Some(body.to_string())
+}
+
 fn records(text: &str, remote: bool) -> Vec<Entry> {
+    let mut current_section: Option<String> = None;
     text.lines()
         .enumerate()
         .filter_map(|(index, line)| {
             let line = line.trim();
+            if line.is_empty() {
+                current_section = None;
+                return None;
+            }
             let disabled = line.starts_with(OFF);
+            if !disabled && line.starts_with('#') {
+                if let Some(sec) = clean_section_header(line) {
+                    current_section = Some(sec);
+                } else if line.contains("===") {
+                    current_section = None;
+                }
+                return None;
+            }
             if disabled && remote {
                 return None;
             }
@@ -46,6 +80,11 @@ fn records(text: &str, remote: bool) -> Vec<Entry> {
                 target: v.trim().into(),
                 enabled: !disabled,
                 remote,
+                section: if remote {
+                    None
+                } else {
+                    current_section.clone()
+                },
             })
         })
         .collect()
@@ -221,6 +260,42 @@ impl Hosts {
         }
         Ok(lines.join("\n") + "\n")
     }
+    pub fn preview_with_text(&self, next_text: String) -> Res<Self> {
+        if !next_text.starts_with("[Host]\n")
+            || next_text.contains("#!include")
+            || next_text.contains("\n[")
+        {
+            return Err("Host 草稿结构异常".into());
+        }
+        let mut entries = records(&next_text, false);
+        entries.extend(self.entries.iter().filter(|e| e.remote).cloned());
+        Ok(Self {
+            entries,
+            text: next_text,
+            parent: self.parent.clone(),
+        })
+    }
+
+    pub fn upsert_draft(&self, domain_raw: &str, target_raw: &str) -> Res<String> {
+        let clean = domain(domain_raw)?;
+        if clean.ends_with(".ts.net") {
+            return Err("MagicDNS 域名受保护，不可覆盖".into());
+        }
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|e| !e.remote && e.name.eq_ignore_ascii_case(&clean))
+        {
+            if existing.protected() {
+                return Err("MagicDNS 受保护".into());
+            }
+            let ids = BTreeSet::from([existing.index]);
+            self.edit(&ids, Edit::Set(clean, target_raw.to_string()))
+        } else {
+            self.edit(&BTreeSet::new(), Edit::Set(clean, target_raw.to_string()))
+        }
+    }
+
     pub fn apply(&self, next: String) -> Res<Self> {
         let dir = support();
         let lock = fs::File::options()
@@ -294,6 +369,7 @@ impl Hosts {
         }
     }
 }
+#[allow(dead_code)]
 pub fn lookup(raw: &str) -> Res<String> {
     let q = domain(raw)?;
     if q.starts_with("*.") {
@@ -314,6 +390,736 @@ pub fn lookup(raw: &str) -> Res<String> {
         return Err("没有解析结果".into());
     }
     Ok(format!("{q}　{}", show.join("　")))
+}
+
+// -----------------------------------------------------------------------------
+// Collapsible Rule-Group Tree Builder for Host Entries
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostTreeItem {
+    Single(Entry),
+    Group {
+        key: String,
+        title: String,
+        target: String,
+        entries: Vec<Entry>,
+    },
+}
+
+fn infer_domain_family(name: &str) -> Option<&'static str> {
+    let bare = name.trim().trim_start_matches("*.").to_ascii_lowercase();
+    if [
+        "jianying.com",
+        "bytedance.com",
+        "bytetos.com",
+        "byteimg.com",
+        "vlabstatic.com",
+        "ibytedapm.com",
+        "ibytedapm.net",
+        "zijieapi.com",
+        "douyin.com",
+        "douyinpic.com",
+        "douyinvod.com",
+        "douyincdn.com",
+        "douyinstatic.com",
+        "pstatp.com",
+        "snssdk.com",
+        "volccdn.com",
+        "feishupkg.net",
+        "feishucdn.net",
+        "feishu.cn",
+    ]
+    .iter()
+    .any(|d| bare == *d || bare.ends_with(&format!(".{d}")))
+    {
+        return Some("字节系分流组");
+    }
+    if [
+        "taobao.com",
+        "tmall.com",
+        "alicdn.com",
+        "alikunlun.com",
+        "tbcdn.cn",
+        "alipay.com",
+        "alipayobjects.com",
+        "aliyun.com",
+    ]
+    .iter()
+    .any(|d| bare == *d || bare.ends_with(&format!(".{d}")))
+    {
+        return Some("阿里系分流组");
+    }
+    if [
+        "qq.com",
+        "wechat.com",
+        "weixin.qq.com",
+        "gtimg.cn",
+        "qpic.cn",
+        "qlogo.cn",
+        "idqqimg.com",
+        "myqcloud.com",
+        "cdn-go.cn",
+    ]
+    .iter()
+    .any(|d| bare == *d || bare.ends_with(&format!(".{d}")))
+    {
+        return Some("腾讯系分流组");
+    }
+    if ["baidu.com", "bdstatic.com", "bdimg.com", "bcebos.com"]
+        .iter()
+        .any(|d| bare == *d || bare.ends_with(&format!(".{d}")))
+    {
+        return Some("百度系分流组");
+    }
+    if ["bilibili.com", "hdslb.com", "bilivideo.com", "biliapi.net"]
+        .iter()
+        .any(|d| bare == *d || bare.ends_with(&format!(".{d}")))
+    {
+        return Some("B 站分流组");
+    }
+    None
+}
+
+fn root_domain_suffix(name: &str) -> Option<String> {
+    let bare = name.trim().trim_start_matches("*.").to_ascii_lowercase();
+    let parts: Vec<&str> = bare.split('.').collect();
+    if parts.len() >= 2 {
+        Some(format!(
+            "{}.{}",
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        ))
+    } else {
+        None
+    }
+}
+
+pub fn group_host_entries(entries: &[Entry]) -> Vec<HostTreeItem> {
+    struct Bucket {
+        key: String,
+        title: String,
+        target: String,
+        items: Vec<Entry>,
+    }
+
+    let mut order: Vec<Option<String>> = Vec::new();
+    let mut singles: Vec<Entry> = Vec::new();
+    let mut buckets: HashMap<String, Bucket> = HashMap::new();
+
+    for e in entries {
+        if e.protected() {
+            singles.push(e.clone());
+            order.push(None);
+            continue;
+        }
+
+        let (key, title, target) = if e.remote {
+            let root = root_domain_suffix(&e.name).unwrap_or_else(|| e.name.clone());
+            (
+                format!("remote::{root}"),
+                format!("{root} 远程组"),
+                "远程映射".to_string(),
+            )
+        } else if let Some(ref sec) = e.section {
+            (
+                format!("sec::{sec}::{}", e.target),
+                sec.clone(),
+                e.target.clone(),
+            )
+        } else if let Some(fam) = infer_domain_family(&e.name) {
+            (
+                format!("fam::{fam}::{}", e.target),
+                fam.to_string(),
+                e.target.clone(),
+            )
+        } else if let Some(server) = e.target.strip_prefix("server:") {
+            (
+                format!("dns::{server}"),
+                format!("指定 DNS · {server}"),
+                e.target.clone(),
+            )
+        } else {
+            singles.push(e.clone());
+            order.push(None);
+            continue;
+        };
+
+        if let Some(bucket) = buckets.get_mut(&key) {
+            bucket.items.push(e.clone());
+        } else {
+            buckets.insert(
+                key.clone(),
+                Bucket {
+                    key: key.clone(),
+                    title,
+                    target,
+                    items: vec![e.clone()],
+                },
+            );
+            order.push(Some(key));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut single_iter = singles.into_iter();
+    for slot in order {
+        match slot {
+            None => {
+                if let Some(e) = single_iter.next() {
+                    out.push(HostTreeItem::Single(e));
+                }
+            }
+            Some(key) => {
+                if let Some(mut bucket) = buckets.remove(&key) {
+                    if bucket.items.len() >= 2 {
+                        out.push(HostTreeItem::Group {
+                            key: bucket.key,
+                            title: bucket.title,
+                            target: bucket.target,
+                            entries: bucket.items,
+                        });
+                    } else if let Some(one) = bucket.items.pop() {
+                        out.push(HostTreeItem::Single(one));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Live Multi-Upstream DNS Diagnosis + GeoIP + Surge Rule Match Trace
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedIp {
+    pub ip: String,
+    pub record_type: String,
+    pub location: String,
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamProbe {
+    pub id: String,
+    pub label: String,
+    pub server_ip: Option<String>,
+    pub latency_ms: Option<u32>,
+    pub ips: Vec<String>,
+    pub ttl_secs: Option<u32>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DnsDiagnosis {
+    pub domain: String,
+    pub resolved_ips: Vec<ResolvedIp>,
+    pub cname_chain: Vec<String>,
+    pub surge_server: String,
+    pub surge_duration_ms: Option<u32>,
+    pub ttl_secs: Option<u32>,
+    pub upstreams: Vec<UpstreamProbe>,
+    pub host_match_name: Option<String>,
+    pub host_match_target: Option<String>,
+    pub host_match_remote: bool,
+    pub surge_rule: Option<RouteExplain>,
+}
+
+pub fn normalize_diag_domain(raw: &str) -> Res<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest.to_string();
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host.to_string();
+    }
+    if let Some((host, _)) = s.split_once(':') {
+        s = host.to_string();
+    }
+    s = s.trim_start_matches("*.").trim_end_matches('.').to_string();
+    domain(&s)
+}
+
+pub fn match_host_entry<'a>(entries: &'a [Entry], query: &str) -> Option<&'a Entry> {
+    let q = query.trim().to_ascii_lowercase();
+    // Prefer enabled exact match, then enabled wildcard match (local before remote)
+    if let Some(e) = entries
+        .iter()
+        .find(|e| e.enabled && !e.remote && e.name.eq_ignore_ascii_case(&q))
+    {
+        return Some(e);
+    }
+    if let Some(e) = entries.iter().find(|e| {
+        e.enabled
+            && !e.remote
+            && e.name.starts_with("*.")
+            && (q == e.name[2..].to_ascii_lowercase()
+                || q.ends_with(&format!(".{}", e.name[2..].to_ascii_lowercase())))
+    }) {
+        return Some(e);
+    }
+    entries.iter().find(|e| {
+        e.enabled
+            && e.remote
+            && (e.name.eq_ignore_ascii_case(&q)
+                || (e.name.starts_with("*.")
+                    && (q == e.name[2..].to_ascii_lowercase()
+                        || q.ends_with(&format!(".{}", e.name[2..].to_ascii_lowercase())))))
+    })
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ParsedSurgeLookup {
+    a_ips: Vec<String>,
+    aaaa_ips: Vec<String>,
+    server: String,
+    cname_chain: Vec<String>,
+    duration_ms: Option<u32>,
+    ttl_secs: Option<u32>,
+}
+
+fn parse_surge_dns_lookup(stdout: &str) -> ParsedSurgeLookup {
+    let mut out = ParsedSurgeLookup::default();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("A:") {
+            let val = rest.trim();
+            if val != "(none)" && !val.is_empty() {
+                for ip in val.split(',') {
+                    let ip = ip.trim();
+                    if ip.parse::<IpAddr>().is_ok() {
+                        out.a_ips.push(ip.to_string());
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("AAAA:") {
+            let val = rest.trim();
+            if val != "(none)" && !val.is_empty() {
+                for ip in val.split(',') {
+                    let ip = ip.trim();
+                    if ip.parse::<IpAddr>().is_ok() {
+                        out.aaaa_ips.push(ip.to_string());
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Server:") {
+            out.server = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("Path:") {
+            out.cname_chain = rest
+                .split("->")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        } else if let Some(rest) = line.strip_prefix("Duration:") {
+            let num = rest.trim().trim_end_matches("ms").trim();
+            if let Ok(ms) = num.parse::<f64>() {
+                out.duration_ms = Some(ms.round().max(1.0) as u32);
+            }
+        } else if let Some(rest) = line.strip_prefix("Expires in:") {
+            let num = rest.trim().trim_end_matches('s').trim();
+            if let Ok(sec) = num.parse::<f64>() {
+                out.ttl_secs = Some(sec.round().max(0.0) as u32);
+            }
+        }
+    }
+    out
+}
+
+fn parse_dig_output(stdout: &str) -> (Vec<String>, Option<u32>, Option<u32>) {
+    let mut ips = Vec::new();
+    let mut ttl_secs: Option<u32> = None;
+    let mut query_ms: Option<u32> = None;
+
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(";; Query time:") {
+            let num = rest.trim().split_whitespace().next().unwrap_or("");
+            if let Ok(ms) = num.parse::<u32>() {
+                query_ms = Some(ms.max(1));
+            }
+            continue;
+        }
+        if line.starts_with(';') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 && (cols[3] == "A" || cols[3] == "AAAA") {
+            if let Ok(ttl) = cols[1].parse::<u32>() {
+                ttl_secs = Some(match ttl_secs {
+                    Some(prev) => prev.min(ttl),
+                    None => ttl,
+                });
+            }
+            if cols[4].parse::<IpAddr>().is_ok() {
+                ips.push(cols[4].to_string());
+            }
+        }
+    }
+    (ips, ttl_secs, query_ms)
+}
+
+fn probe_udp_dns(server_ip: &str, label: &str, query: &str) -> UpstreamProbe {
+    let started = Instant::now();
+    let server_arg = format!("@{server_ip}");
+    let out = Command::new("/usr/bin/dig")
+        .args([
+            "+noall",
+            "+answer",
+            "+stats",
+            "+time=2",
+            "+tries=1",
+            &server_arg,
+            query,
+            "A",
+        ])
+        .output();
+    let elapsed_ms = started.elapsed().as_millis().max(1) as u32;
+    match out {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let (ips, ttl_secs, dig_ms) = parse_dig_output(&stdout);
+            UpstreamProbe {
+                id: server_ip.to_string(),
+                label: label.to_string(),
+                server_ip: Some(server_ip.to_string()),
+                latency_ms: dig_ms.or(Some(elapsed_ms)),
+                ips,
+                ttl_secs,
+                error: None,
+            }
+        }
+        _ => UpstreamProbe {
+            id: server_ip.to_string(),
+            label: label.to_string(),
+            server_ip: Some(server_ip.to_string()),
+            latency_ms: None,
+            ips: Vec::new(),
+            ttl_secs: None,
+            error: Some("超时".to_string()),
+        },
+    }
+}
+
+fn parse_doh_json(body: &str) -> (Vec<String>, Option<u32>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (Vec::new(), None);
+    };
+    let mut ips = Vec::new();
+    let mut ttl_secs: Option<u32> = None;
+    if let Some(arr) = val.get("Answer").and_then(|v| v.as_array()) {
+        for item in arr {
+            let rtype = item.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+            if rtype == 1 || rtype == 28 {
+                if let Some(data) = item.get("data").and_then(|v| v.as_str()) {
+                    if data.parse::<IpAddr>().is_ok() {
+                        ips.push(data.to_string());
+                    }
+                }
+                if let Some(ttl) = item.get("TTL").and_then(|v| v.as_u64()) {
+                    let t = ttl as u32;
+                    ttl_secs = Some(match ttl_secs {
+                        Some(prev) => prev.min(t),
+                        None => t,
+                    });
+                }
+            }
+        }
+    }
+    (ips, ttl_secs)
+}
+
+fn probe_doh(query: &str) -> UpstreamProbe {
+    let endpoints = [
+        (
+            "DoH (AliDNS)",
+            format!("https://dns.alidns.com/resolve?name={query}&type=A"),
+        ),
+        (
+            "DoH (Cloudflare)",
+            format!("https://cloudflare-dns.com/dns-query?name={query}&type=A"),
+        ),
+    ];
+    for (label, url) in endpoints {
+        let started = Instant::now();
+        let out = Command::new("/usr/bin/curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "2",
+                "-H",
+                "accept: application/dns-json",
+                &url,
+            ])
+            .output();
+        let elapsed_ms = started.elapsed().as_millis().max(1) as u32;
+        if let Ok(o) = out {
+            if o.status.success() {
+                let body = String::from_utf8_lossy(&o.stdout);
+                let (ips, ttl_secs) = parse_doh_json(&body);
+                if !ips.is_empty() {
+                    return UpstreamProbe {
+                        id: "doh".to_string(),
+                        label: label.to_string(),
+                        server_ip: None,
+                        latency_ms: Some(elapsed_ms),
+                        ips,
+                        ttl_secs,
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+    UpstreamProbe {
+        id: "doh".to_string(),
+        label: "DoH (Ali / Cloudflare)".to_string(),
+        server_ip: None,
+        latency_ms: None,
+        ips: Vec::new(),
+        ttl_secs: None,
+        error: Some("超时".to_string()),
+    }
+}
+
+fn classify_local_ip(ip_str: &str) -> Option<&'static str> {
+    let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        return None;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback() {
+                Some("本地回环 (Loopback)")
+            } else if o[0] == 100 && (o[1] & 0b1100_0000) == 64 {
+                Some("Tailscale / CGNAT 内网")
+            } else if v4.is_private() {
+                Some("局域网内网 (RFC1918)")
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                Some("本地回环 (IPv6)")
+            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                Some("本地私有 IPv6 (ULA)")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_ip_geo_batch(body: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(body) else {
+        return map;
+    };
+    for item in arr {
+        if item.get("status").and_then(|v| v.as_str()) != Some("success") {
+            continue;
+        }
+        let Some(query) = item.get("query").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let country = item.get("country").and_then(|v| v.as_str()).unwrap_or("");
+        let region = item
+            .get("regionName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let city = item.get("city").and_then(|v| v.as_str()).unwrap_or("");
+        let org = item
+            .get("org")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.get("isp").and_then(|v| v.as_str()))
+            .unwrap_or("");
+
+        let mut geo = String::new();
+        if !country.is_empty() {
+            geo.push_str(country);
+        }
+        if !region.is_empty() && region != country {
+            geo.push_str(region);
+        }
+        if !city.is_empty() && city != region && !city.starts_with(region) {
+            geo.push_str(city);
+        }
+        let label = if !geo.is_empty() && !org.is_empty() {
+            format!("{geo} · {org}")
+        } else if !geo.is_empty() {
+            geo
+        } else if !org.is_empty() {
+            org.to_string()
+        } else {
+            "公网地址".to_string()
+        };
+        map.insert(query.to_string(), label);
+    }
+    map
+}
+
+fn fetch_ip_geolocations(ips: &[String]) -> HashMap<String, String> {
+    let public_ips: Vec<&String> = ips
+        .iter()
+        .filter(|ip| classify_local_ip(ip).is_none())
+        .take(6)
+        .collect();
+    if public_ips.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(payload) = serde_json::to_string(&public_ips) else {
+        return HashMap::new();
+    };
+    let Ok(out) = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "2",
+            "-X",
+            "POST",
+            "http://ip-api.com/batch?fields=status,query,country,regionName,city,isp,org&lang=zh-CN",
+            "-d",
+            &payload,
+        ])
+        .output()
+    else {
+        return HashMap::new();
+    };
+    if !out.status.success() {
+        return HashMap::new();
+    }
+    parse_ip_geo_batch(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn diagnose_domain(raw: &str, entries: &[Entry]) -> Res<DnsDiagnosis> {
+    let q = normalize_diag_domain(raw)?;
+    let matched = match_host_entry(entries, &q).cloned();
+    let custom_server = matched
+        .as_ref()
+        .and_then(|e| e.target.strip_prefix("server:"))
+        .filter(|ip| *ip != "223.5.5.5" && *ip != "119.29.29.29" && *ip != "100.100.100.100")
+        .map(str::to_string);
+
+    let q_ref = q.as_str();
+    let (surge_lookup, surge_rule, ali_probe, dnspod_probe, doh_probe, custom_probe) =
+        std::thread::scope(|s| {
+            let t_surge = s.spawn(move || {
+                cli(&["dns", "lookup", q_ref])
+                    .ok()
+                    .map(|out| parse_surge_dns_lookup(&out))
+                    .unwrap_or_default()
+            });
+            let t_rule = s.spawn(move || explain_domain_via_cli(q_ref).ok());
+            let t_ali = s.spawn(move || probe_udp_dns("223.5.5.5", "223.5.5.5", q_ref));
+            let t_dnspod = s.spawn(move || probe_udp_dns("119.29.29.29", "119.29.29.29", q_ref));
+            let t_doh = s.spawn(move || probe_doh(q_ref));
+            let t_custom = custom_server
+                .as_deref()
+                .map(|ip| s.spawn(move || probe_udp_dns(ip, ip, q_ref)));
+
+            (
+                t_surge.join().unwrap_or_default(),
+                t_rule.join().ok().flatten(),
+                t_ali.join().ok(),
+                t_dnspod.join().ok(),
+                t_doh.join().ok(),
+                t_custom.and_then(|h| h.join().ok()),
+            )
+        });
+
+    let mut upstreams = Vec::new();
+    if let Some(p) = custom_probe {
+        upstreams.push(p);
+    }
+    if let Some(p) = ali_probe {
+        upstreams.push(p);
+    }
+    if let Some(p) = dnspod_probe {
+        upstreams.push(p);
+    }
+    if let Some(p) = doh_probe {
+        upstreams.push(p);
+    }
+
+    // Collect distinct IPs (prefer Surge lookup results, fallback to fastest upstream)
+    let mut raw_ips: Vec<(String, String)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ip in &surge_lookup.a_ips {
+        if seen.insert(ip.clone()) {
+            raw_ips.push((ip.clone(), "A".to_string()));
+        }
+    }
+    for ip in &surge_lookup.aaaa_ips {
+        if seen.insert(ip.clone()) {
+            raw_ips.push((ip.clone(), "AAAA".to_string()));
+        }
+    }
+    if raw_ips.is_empty() {
+        for up in &upstreams {
+            for ip in &up.ips {
+                if seen.insert(ip.clone()) {
+                    let kind = if ip.contains(':') { "AAAA" } else { "A" };
+                    raw_ips.push((ip.clone(), kind.to_string()));
+                }
+            }
+            if !raw_ips.is_empty() {
+                break;
+            }
+        }
+    }
+    raw_ips.truncate(5);
+
+    let ip_list: Vec<String> = raw_ips.iter().map(|(ip, _)| ip.clone()).collect();
+    let geo_map = fetch_ip_geolocations(&ip_list);
+
+    let base_latency = surge_lookup
+        .duration_ms
+        .or_else(|| upstreams.iter().filter_map(|u| u.latency_ms).min());
+
+    let resolved_ips: Vec<ResolvedIp> = raw_ips
+        .into_iter()
+        .map(|(ip, record_type)| {
+            let location = if let Some(local) = classify_local_ip(&ip) {
+                local.to_string()
+            } else if let Some(geo) = geo_map.get(&ip) {
+                geo.clone()
+            } else {
+                format!("公网 {record_type}")
+            };
+            ResolvedIp {
+                ip,
+                record_type,
+                location,
+                latency_ms: base_latency,
+            }
+        })
+        .collect();
+
+    let ttl_secs = surge_lookup
+        .ttl_secs
+        .filter(|&s| s > 0)
+        .or_else(|| upstreams.iter().filter_map(|u| u.ttl_secs).find(|&s| s > 0))
+        .or(surge_lookup.ttl_secs);
+
+    Ok(DnsDiagnosis {
+        domain: q,
+        resolved_ips,
+        cname_chain: surge_lookup.cname_chain,
+        surge_server: surge_lookup.server,
+        surge_duration_ms: surge_lookup.duration_ms,
+        ttl_secs,
+        upstreams,
+        host_match_name: matched.as_ref().map(|e| e.name.clone()),
+        host_match_target: matched.as_ref().map(|e| e.target.clone()),
+        host_match_remote: matched.as_ref().is_some_and(|e| e.remote),
+        surge_rule,
+    })
 }
 
 #[cfg(test)]
@@ -388,5 +1194,96 @@ mod tests {
                 .is_err()
         );
         assert!(parse(SAMPLE.into(), vec![], "unrelated.com = 127.0.0.1").is_err())
+    }
+
+    #[test]
+    fn groups_host_entries_by_comment_section_and_keeps_magicdns_single() {
+        let text = "\
+[Host]
+# ===== 1. MagicDNS =====
+*.taildemo01.ts.net = server:100.100.100.100
+# 字节 / 剪映 / 抖音
+*.jianying.com = server:223.5.5.5
+jianying.com = server:223.5.5.5
+*.douyin.com = server:223.5.5.5
+# 阿里
+*.taobao.com = server:223.5.5.5
+*.tmall.com = server:223.5.5.5
+";
+        let h = parse(text.into(), vec![], text).unwrap();
+        let tree = group_host_entries(&h.entries);
+        assert_eq!(tree.len(), 3);
+        assert!(matches!(&tree[0], HostTreeItem::Single(e) if e.protected()));
+        assert!(
+            matches!(&tree[1], HostTreeItem::Group { title, entries, .. } if title == "字节 / 剪映 / 抖音" && entries.len() == 3)
+        );
+        assert!(
+            matches!(&tree[2], HostTreeItem::Group { title, entries, .. } if title == "阿里" && entries.len() == 2)
+        );
+    }
+
+    #[test]
+    fn upserts_host_draft_for_new_and_existing_domains() {
+        let h = load(SAMPLE);
+        let updated = h
+            .upsert_draft("example.org", "server:119.29.29.29")
+            .unwrap();
+        assert!(updated.contains("example.org = server:119.29.29.29"));
+        let inserted = h
+            .upsert_draft("new.example.org", "server:119.29.29.29")
+            .unwrap();
+        assert!(inserted.contains("new.example.org = server:119.29.29.29"));
+        let preview = h.preview_with_text(inserted).unwrap();
+        assert!(preview.entries.iter().any(|e| e.name == "new.example.org"));
+    }
+
+    #[test]
+    fn parses_surge_lookup_dig_doh_and_geo_batch() {
+        let surge_out = "\
+Domain: jianying.com
+A: 183.36.42.103, 59.42.248.103
+AAAA: (none)
+Server: 223.5.5.5
+Path: jianying.com -> jianying.com.bytedns1.com -> 183.36.42.103
+Duration: 144.67 ms
+Expires in: 55.0 s
+";
+        let parsed = parse_surge_dns_lookup(surge_out);
+        assert_eq!(parsed.a_ips, vec!["183.36.42.103", "59.42.248.103"]);
+        assert_eq!(parsed.server, "223.5.5.5");
+        assert_eq!(parsed.duration_ms, Some(145));
+        assert_eq!(parsed.ttl_secs, Some(55));
+        assert_eq!(parsed.cname_chain.len(), 3);
+
+        let dig_out = "\
+jianying.com. 60 IN CNAME foo.cdn.com.
+foo.cdn.com. 15 IN A 14.215.55.54
+;; Query time: 18 msec
+";
+        let (ips, ttl, ms) = parse_dig_output(dig_out);
+        assert_eq!(ips, vec!["14.215.55.54"]);
+        assert_eq!(ttl, Some(15));
+        assert_eq!(ms, Some(18));
+
+        let doh = r#"{"Answer":[{"type":5,"TTL":120,"data":"a.b."},{"type":1,"TTL":45,"data":"1.2.3.4"}]}"#;
+        let (d_ips, d_ttl) = parse_doh_json(doh);
+        assert_eq!(d_ips, vec!["1.2.3.4"]);
+        assert_eq!(d_ttl, Some(45));
+
+        let geo = r#"[{"status":"success","query":"14.215.55.54","country":"中国","regionName":"广东","city":"广州市","isp":"Chinanet","org":"Chinanet GD"}]"#;
+        let geo_map = parse_ip_geo_batch(geo);
+        assert_eq!(
+            geo_map.get("14.215.55.54").map(String::as_str),
+            Some("中国广东广州市 · Chinanet GD")
+        );
+    }
+
+    #[test]
+    fn matches_wildcard_and_exact_host_entries() {
+        let h = load(SAMPLE);
+        let exact = match_host_entry(&h.entries, "example.org").unwrap();
+        assert_eq!(exact.name, "example.org");
+        let wild = match_host_entry(&h.entries, "api.example.org").unwrap();
+        assert_eq!(wild.name, "*.example.org");
     }
 }
