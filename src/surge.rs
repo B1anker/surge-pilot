@@ -1,4 +1,11 @@
 pub mod hosts;
+pub mod resources;
+pub use resources::{
+    ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
+    fetch_external_resources_with_groups, format_compact_count, load_resource_preview,
+    now_unix_secs, open_in_editor, reveal_in_finder, update_all_external_resources,
+    update_single_external_resource,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -171,16 +178,6 @@ pub fn test_policy_group_latency(group_name: &str) -> Result<String, String> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ExternalResource {
-    pub kind: String,
-    pub location: String,
-    pub status: String,
-    pub title: String,
-    pub url_masked: String,
-    pub updated_at: String,
-}
-
 fn mask_sensitive_url(raw: &str) -> String {
     if let Ok(url) = url::Url::parse(raw) {
         return format!("{}/…", url.origin().ascii_serialization());
@@ -217,134 +214,6 @@ fn safe_ruleset_display_name(raw: &str) -> Option<String> {
         return None;
     }
     Some(seg.to_string())
-}
-
-pub fn fetch_external_resources(active_profile_name: &str) -> Vec<ExternalResource> {
-    let mut items = Vec::new();
-
-    // 1. Parse #!include airport subscriptions directly from active .conf (masked!)
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let conf_path = PathBuf::from(&home)
-        .join("Library/Application Support/Surge/Profiles")
-        .join(format!("{active_profile_name}.conf"));
-
-    if let Ok(content) = fs::read_to_string(&conf_path) {
-        let mut current_section = String::new();
-        for raw in content.lines() {
-            let line = raw.trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                current_section = line.to_string();
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("#!include") {
-                if current_section.eq_ignore_ascii_case("[Proxy]") {
-                    let url = rest.trim().split_whitespace().next().unwrap_or("");
-                    if !url.is_empty() {
-                        let masked = mask_sensitive_url(url);
-                        let host = extract_host(url);
-                        items.push(ExternalResource {
-                            kind: "机场订阅 (#!include)".to_string(),
-                            location: if url.starts_with("http") {
-                                "remote".to_string()
-                            } else {
-                                "local".to_string()
-                            },
-                            status: "active".to_string(),
-                            title: if host.is_empty() {
-                                "机场节点订阅".to_string()
-                            } else {
-                                format!("机场订阅 · {host}")
-                            },
-                            url_masked: masked,
-                            updated_at: "托管自动同步".to_string(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Fetch live external resources from surge-cli
-    if has_surge_cli() {
-        if let Ok(output) = Command::new(SURGE_CLI_PATH)
-            .args(["external-resource", "list"])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let mut cur: Option<ExternalResource> = None;
-
-                for raw in stdout.lines() {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if !raw.starts_with(' ') && !raw.starts_with('\t') {
-                        if let Some(r) = cur.take() {
-                            items.push(r);
-                        }
-                        // Format: "<key> [ruleset, remote, ready]"
-                        let (_key, meta) = match trimmed.split_once('[') {
-                            Some((k, m)) => (k.trim(), m.trim_end_matches(']')),
-                            None => (trimmed, ""),
-                        };
-                        let meta_parts: Vec<&str> = meta.split(',').map(|s| s.trim()).collect();
-                        let raw_kind = meta_parts.first().copied().unwrap_or("resource");
-                        let kind = match raw_kind {
-                            "policy-group" => "机场节点列表".to_string(),
-                            "ruleset" => "外部规则集".to_string(),
-                            other => other.to_string(),
-                        };
-                        let location = meta_parts.get(1).copied().unwrap_or("").to_string();
-                        let status = meta_parts.get(2).copied().unwrap_or("ready").to_string();
-
-                        cur = Some(ExternalResource {
-                            kind,
-                            location,
-                            status,
-                            title: String::new(),
-                            url_masked: String::new(),
-                            updated_at: String::new(),
-                        });
-                    } else if let Some(ref mut r) = cur {
-                        if let Some(upd) = trimmed.strip_prefix("Updated:") {
-                            r.updated_at = upd.trim().to_string();
-                        } else if r.url_masked.is_empty() {
-                            let masked = mask_sensitive_url(trimmed);
-                            r.title = safe_ruleset_display_name(trimmed)
-                                .unwrap_or_else(|| masked.clone());
-                            r.url_masked = masked;
-                        }
-                    }
-                }
-                if let Some(r) = cur.take() {
-                    items.push(r);
-                }
-            }
-        }
-    }
-
-    items
-}
-
-pub fn update_all_external_resources() -> Result<String, String> {
-    if !has_surge_cli() {
-        return Err("未找到 surge-cli".to_string());
-    }
-    let output = Command::new(SURGE_CLI_PATH)
-        .args(["external-resource", "update", "all"])
-        .output()
-        .map_err(|e| format!("更新失败: {e}"))?;
-    if output.status.success() {
-        Ok("已触发 Surge 更新全部外部订阅与规则集".to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if !stderr.is_empty() {
-            stderr
-        } else {
-            "更新外部资源失败".to_string()
-        })
-    }
 }
 
 #[derive(Clone, Debug)]

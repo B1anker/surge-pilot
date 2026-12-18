@@ -1,6 +1,7 @@
 mod dns;
 mod routes;
 pub mod style;
+mod subscriptions;
 mod views;
 
 use crate::apps::{InstalledApp, app_icon_lookup_keys, discover_installed_apps};
@@ -9,11 +10,11 @@ use crate::surge::{
     HourlyTrafficReport, OverrideRule, PolicyGroup, ProcessTrafficBreakdown, RecentTrafficSnapshot,
     RouteExplain, RuleType, RuleUsageStat, SERVICE_BUNDLES, SurgeWorkspace, TrafficStatDb,
     TrafficSummary, TrafficWindow, build_rule_hits_index, create_surge_backup,
-    display_process_name, explain_domain_via_cli, fetch_dns_latency, fetch_external_resources,
-    fetch_hourly_traffic, fetch_live_traffic_snapshot, fetch_process_host_breakdown,
-    fetch_rule_usage, fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
-    has_surge_cli, list_backups, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
-    test_policy_group_latency, update_all_external_resources,
+    display_process_name, explain_domain_via_cli, fetch_dns_latency,
+    fetch_external_resources_with_groups, fetch_hourly_traffic, fetch_live_traffic_snapshot,
+    fetch_process_host_breakdown, fetch_rule_usage, fetch_traffic_stat_db, fetch_traffic_summary,
+    format_bytes, format_rate, has_surge_cli, list_backups, normalize_input, rule_has_flag,
+    rule_process_value, set_rule_flag, test_policy_group_latency, update_all_external_resources,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
@@ -150,6 +151,7 @@ pub(super) struct ZoomDragState {
 pub struct SurgePilotApp {
     focus_handle: FocusHandle,
     dns: dns::Panel,
+    subs: subscriptions::Panel,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -294,7 +296,8 @@ impl SurgePilotApp {
         } else {
             Vec::new()
         };
-        let external_resources = fetch_external_resources(&workspace.active_profile_name);
+        let external_resources =
+            fetch_external_resources_with_groups(&workspace.active_profile_name, &workspace.groups);
         let backups = list_backups();
 
         let default_group = workspace
@@ -455,6 +458,7 @@ impl SurgePilotApp {
         );
 
         let (dns, dns_sub) = dns::Panel::new(window, cx);
+        let (subs, subs_sub) = subscriptions::Panel::new(&external_resources, window, cx);
         let blocked = workspace.error.is_some();
         let status_message = workspace.error.clone().unwrap_or_else(|| {
             if !workspace.is_draft_mode {
@@ -473,11 +477,14 @@ impl SurgePilotApp {
         let mut app = Self {
             focus_handle,
             dns,
+            subs,
             saved: workspace.clone(),
             busy: false,
             workspace,
             active_view: if std::env::args().any(|s| s == "--hosts") {
                 ActiveView::Dns
+            } else if std::env::args().any(|s| s == "--subscriptions") {
+                ActiveView::Subscriptions
             } else {
                 ActiveView::Routes
             },
@@ -565,7 +572,7 @@ impl SurgePilotApp {
             is_dark: false,
             surge_cli_ready,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
-            _subscriptions: vec![sub1, sub2, sub3, sub4, sub5, sub6, dns_sub],
+            _subscriptions: vec![sub1, sub2, sub3, sub4, sub5, sub6, dns_sub, subs_sub],
         };
         app.rebuild_render_caches();
         app.ensure_apps_scanned(cx);
@@ -1316,10 +1323,11 @@ impl SurgePilotApp {
         }
         self.ext_loading = true;
         let profile = self.workspace.active_profile_name.clone();
+        let groups = self.workspace.groups.clone();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             let res = update_all_external_resources();
-            let list = fetch_external_resources(&profile);
+            let list = fetch_external_resources_with_groups(&profile, &groups);
             (res, list)
         });
         cx.spawn(async move |this, cx| {
@@ -1329,6 +1337,11 @@ impl SurgePilotApp {
                 match res {
                     Ok(msg) => {
                         app.external_resources = list;
+                        app.subs.item_errors.clear();
+                        app.subs.invalidate_preview();
+                        if let Some(sel) = app.current_selected_resource().cloned() {
+                            app.subs.ensure_preview_loaded(&sel);
+                        }
                         app.set_status(msg, false, cx);
                     }
                     Err(e) => {
@@ -2329,6 +2342,7 @@ impl SurgePilotApp {
         };
         let raw_query = self.search_input.read(cx).value().trim().to_string();
         let dns_query = self.dns.query.read(cx).value().trim().to_string();
+        let subs_query = self.subs.query.read(cx).value().trim().to_string();
 
         let (crumb_parent, crumb_current) = match self.active_view {
             ActiveView::Routes => ("路由", "个人分流规则"),
@@ -2452,6 +2466,60 @@ impl SurgePilotApp {
                     )
                 })
                 .when(dns_query.is_empty(), |el| el.child(kbd_badge("⌘K", p)))
+                .into_any_element(),
+            ActiveView::Subscriptions => h_flex()
+                .flex_1()
+                .max_w(px(400.))
+                .h(px(30.))
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(if !subs_query.is_empty() {
+                    p.accent.opacity(0.6)
+                } else {
+                    p.border_strong
+                })
+                .bg(p.surface_subtle)
+                .child(Icon::new(IconName::Search).size(px(13.5)).text_color(
+                    if !subs_query.is_empty() {
+                        p.accent
+                    } else {
+                        p.fg_muted
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.subs.query).appearance(false)),
+                )
+                .when(!subs_query.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id("tb-clear-subs-search")
+                            .test_support()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(p.surface_hover)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(p.fg_muted)
+                            .hover(move |s| s.text_color(p.fg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.subs
+                                    .query
+                                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(10.))),
+                    )
+                })
+                .when(subs_query.is_empty(), |el| el.child(kbd_badge("⌘K", p)))
                 .into_any_element(),
             _ => h_flex()
                 .id("tb-jump-search")
@@ -2673,7 +2741,58 @@ impl SurgePilotApp {
                         )
                     })
                     .when(self.active_view == ActiveView::Subscriptions, |el| {
+                        let priv_on = self.subs.privacy_mode;
                         el.child(
+                            h_flex()
+                                .id("tb-subs-privacy")
+                                .test_support()
+                                .h(px(30.))
+                                .px_2p5()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(if priv_on {
+                                    p.border_strong
+                                } else {
+                                    p.warning.opacity(0.6)
+                                })
+                                .bg(if priv_on {
+                                    p.surface
+                                } else {
+                                    p.warning.opacity(0.12)
+                                })
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if priv_on { p.fg } else { p.warning })
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(if priv_on {
+                                        p.surface_hover
+                                    } else {
+                                        p.warning.opacity(0.18)
+                                    })
+                                    .border_color(if priv_on { p.accent } else { p.warning })
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_subscriptions_privacy(cx);
+                                }))
+                                .child(
+                                    Icon::new(if priv_on {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    })
+                                    .size(px(12.))
+                                    .text_color(if priv_on { p.accent } else { p.warning }),
+                                )
+                                .child(if priv_on {
+                                    "隐私保护"
+                                } else {
+                                    "链接可见"
+                                }),
+                        )
+                        .child(
                             h_flex()
                                 .id("tb-update-ext")
                                 .test_support()
@@ -3359,6 +3478,9 @@ impl Render for SurgePilotApp {
                 if this.active_view == ActiveView::Dns {
                     let h = this.dns.query.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
+                } else if this.active_view == ActiveView::Subscriptions {
+                    let h = this.subs.query.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
                 } else {
                     this.switch_view(ActiveView::Routes, cx);
                     let h = this.search_input.read(cx).focus_handle(cx);
@@ -3387,6 +3509,14 @@ impl Render for SurgePilotApp {
                     this.toggle_inspector(window, cx);
                 } else if this.active_view == ActiveView::Dns {
                     this.toggle_dns_drawer(cx);
+                } else if this.active_view == ActiveView::Subscriptions {
+                    this.subs.inspector_open = !this.subs.inspector_open;
+                    if this.subs.inspector_open {
+                        if let Some(sel) = this.current_selected_resource().cloned() {
+                            this.subs.ensure_preview_loaded(&sel);
+                        }
+                    }
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
@@ -3400,6 +3530,9 @@ impl Render for SurgePilotApp {
                     this.editing_rule_id = None;
                 } else if this.active_view == ActiveView::Dns && this.dns.drawer_open {
                     this.set_dns_drawer_open(false, cx);
+                } else if this.active_view == ActiveView::Subscriptions && this.subs.inspector_open
+                {
+                    this.subs.inspector_open = false;
                 } else if this.inspector_open {
                     this.set_inspector_open(false, cx);
                 } else {
