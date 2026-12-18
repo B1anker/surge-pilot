@@ -29,3 +29,9 @@ AI - DNS Proxy.conf 的 [Rule] 段只保留 `#!include SurgePilot.dconf`。独�
 左侧进入「DNS 与 Host」，或用 `cargo run --locked -- --hosts` 启动。搜索域名或地址，输入具体主机名后回车调用 Surge DNS 查询。添加时在搜索框输入完整域名或 *.example.com，选择指定 DNS 或固定 IP 并填写地址。编辑按钮载入当前值，＋ 多选可批量修改、停用、启用和删除。此页的撤销只影响 Host。
 
 本地记录存放于 Surge Profiles/SurgePilot-Host.dconf。主配置依次引用本地文件和原远程 URL，保持解析顺序。MagicDNS 受保护，远程条目只读。「重新读取」从当前 Surge 获取映射，远程同步仍由 Surge 执行。每次提交在应用支持目录的 backups/Host_* 内备份本地文件，验证主配置并重载，比较生效记录，失败时尝试恢复。检测到外部修改时先重新读取。不要将包含私人 URL 的主配置发给他人。
+
+## 最终配置
+
+侧栏「最终配置」以只读方式展示展开本地引用后的完整配置。`[Rule]` 中本地模块 SurgePilot.sgmodule 的规则在前，随后是独立规则文件 SurgePilot.dconf（或主配置内联规则）；`[Host]` 的 `#!include SurgePilot-Host.dconf` 展开为本地 Host 文件；停用规则以注释保留。远程订阅与远程 Host 的 `#!include` 不联网抓取，保持原样。
+
+默认对链接的路径/参数与节点凭据打码，可用「显示私有链接与凭据」切换为原文，切换后页内会有提示。「复制完整配置」始终复制未打码全文，请勿分享。草稿模式下内容来自当前草稿，尚未写入 Surge。
