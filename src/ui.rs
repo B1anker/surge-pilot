@@ -28,6 +28,7 @@ enum ActiveView {
     Groups,
     Diagnostics,
     ChangesAndBackups,
+    FinalConfig,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub struct SurgePilotApp {
     backups: Vec<BackupEntry>,
     diag_history: Vec<RouteExplain>,
     show_source_code: bool,
+    show_private_links: bool,
     status_message: SharedString,
     status_is_error: bool,
     is_dark: bool,
@@ -162,6 +164,7 @@ impl SurgePilotApp {
             backups,
             diag_history: Vec::new(),
             show_source_code: false,
+            show_private_links: false,
             status_message: status_message.into(),
             status_is_error: blocked,
             is_dark: false,
@@ -352,6 +355,20 @@ impl SurgePilotApp {
         self.set_status("已复制完整 [Rule]，含私有规则源，请勿分享", false, cx);
     }
 
+    fn copy_final_config(&mut self, cx: &mut Context<Self>) {
+        let content = self.workspace.render_final_config(false);
+        if content.is_empty() {
+            self.set_status("最终配置不可用，请检查配置状态", true, cx);
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(content));
+        self.set_status(
+            "已复制完整最终配置（含私有链接与节点凭据），请勿分享",
+            false,
+            cx,
+        );
+    }
+
     fn assign_query_to_group(&mut self, group_id: String, cx: &mut Context<Self>) {
         let raw = self.search_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
@@ -452,7 +469,7 @@ impl SurgePilotApp {
         let active_rule_count = self.workspace.rules.iter().filter(|r| r.enabled).count();
         let changes_count = self.workspace.compute_changes().len();
 
-        let nav_items: [(ActiveView, &str, IconName, Option<String>); 7] = [
+        let nav_items: [(ActiveView, &str, IconName, Option<String>); 8] = [
             (
                 ActiveView::Routes,
                 "我的路由",
@@ -488,6 +505,12 @@ impl SurgePilotApp {
                 } else {
                     Some(self.backups.len().to_string())
                 },
+            ),
+            (
+                ActiveView::FinalConfig,
+                "最终配置",
+                IconName::FileText,
+                None,
             ),
         ];
 
@@ -761,6 +784,14 @@ impl SurgePilotApp {
             ActiveView::ChangesAndBackups => (
                 "本次变更与备份",
                 "修改切线上前先看 Diff 影响范围，随时创建或查阅配置快照备份".to_string(),
+            ),
+            ActiveView::FinalConfig => (
+                "最终配置",
+                if self.show_private_links {
+                    "展开引用并合并本地模块规则后的完整配置 · 正在显示私有链接与凭据".to_string()
+                } else {
+                    "展开引用并合并本地模块规则后的完整配置 · 私有链接与凭据已打码".to_string()
+                },
             ),
         };
 
@@ -2936,6 +2967,242 @@ impl SurgePilotApp {
     }
 
     // -------------------------------------------------------------------------
+    // View 7: Final Config (expanded includes + merged local module rules)
+    // -------------------------------------------------------------------------
+    fn render_final_config_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        let border = cx.theme().border;
+        let secondary = cx.theme().secondary;
+        let secondary_hover = cx.theme().secondary_hover;
+        let muted = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let primary_fg = cx.theme().primary_foreground;
+        let primary_hover = cx.theme().primary_hover;
+        let warning = cx.theme().warning;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let config = self.workspace.render_final_config(!self.show_private_links);
+        let line_count = config.lines().count();
+        let section_count = config
+            .lines()
+            .filter(|l| l.starts_with('[') && l.ends_with(']'))
+            .count();
+
+        let header = h_flex()
+            .px_4()
+            .py_3()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .bg(secondary.opacity(0.3))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child("完整生效配置"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(secondary)
+                            .text_color(muted)
+                            .child(format!("{line_count} 行")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(secondary)
+                            .text_color(muted)
+                            .child(format!("{section_count} 个段")),
+                    )
+                    .when(self.workspace.is_draft_mode, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(warning.opacity(0.14))
+                                .text_color(warning)
+                                .child("草稿状态 · 含未应用修改"),
+                        )
+                    })
+                    .when(self.show_private_links, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(warning.opacity(0.14))
+                                .text_color(warning)
+                                .child("含私有链接与节点凭据，请勿分享"),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .id("toggle-private-links")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(border)
+                            .bg(bg)
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(secondary_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_private_links = !this.show_private_links;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if self.show_private_links {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .size(px(12.)),
+                            )
+                            .child(if self.show_private_links {
+                                "隐藏私有链接与凭据"
+                            } else {
+                                "显示私有链接与凭据"
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .id("copy-final-config")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(primary)
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(primary_fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(primary_hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_final_config(cx)))
+                            .child(
+                                Icon::new(IconName::Copy)
+                                    .size(px(12.))
+                                    .text_color(primary_fg),
+                            )
+                            .child("复制完整配置"),
+                    ),
+            );
+
+        let body: AnyElement = if config.is_empty() {
+            div()
+                .w_full()
+                .p_6()
+                .rounded_xl()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .text_center()
+                .text_sm()
+                .text_color(muted)
+                .child(
+                    self.workspace
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "当前没有可展示的最终配置".to_string()),
+                )
+                .into_any_element()
+        } else {
+            let rows: Vec<AnyElement> = config
+                .lines()
+                .enumerate()
+                .map(|(idx, line)| {
+                    let is_section = line.starts_with('[') && line.ends_with(']');
+                    let is_comment = line.trim_start().starts_with('#');
+                    let color = if is_section {
+                        primary
+                    } else if is_comment {
+                        muted
+                    } else {
+                        fg
+                    };
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(30.))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_color(muted.opacity(0.55))
+                                .child(format!("{}", idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(color)
+                                .when(is_section, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                .child(line.to_string()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            v_flex()
+                .w_full()
+                .rounded_xl()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .overflow_hidden()
+                .child(header)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p_4()
+                        .gap_0p5()
+                        .bg(secondary.opacity(0.35))
+                        .border_t_1()
+                        .border_color(border)
+                        .font_family(mono)
+                        .text_xs()
+                        .line_height(relative(1.65))
+                        .children(rows),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id("final-config-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .child(v_flex().w_full().flex_shrink_0().p_6().child(body))
+    }
+
+    // -------------------------------------------------------------------------
     // Bottom Status Bar
     // -------------------------------------------------------------------------
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3007,6 +3274,7 @@ impl Render for SurgePilotApp {
             ActiveView::ChangesAndBackups => {
                 self.render_changes_and_backups_view(cx).into_any_element()
             }
+            ActiveView::FinalConfig => self.render_final_config_view(cx).into_any_element(),
         };
 
         h_flex()

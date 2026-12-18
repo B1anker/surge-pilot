@@ -1,6 +1,15 @@
 use super::*;
 mod publish;
 const OFF: &str = "# surge-pilot-disabled: ";
+const HOST_FILE: &str = "SurgePilot-Host.dconf";
+const SECRET_KEYS: &[&str] = &[
+    "obfs-password",
+    "password",
+    "passwd",
+    "psk",
+    "secret",
+    "token",
+];
 use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
 
@@ -141,6 +150,13 @@ impl Draft {
             .as_ref()
             .map(|(p, _)| p)
             .unwrap_or(&self.sources[0].0)
+    }
+    fn main_profile(&self) -> Option<(&Path, &[u8])> {
+        if let Some((path, bytes)) = &self.parent_profile {
+            return Some((path.as_path(), bytes.as_slice()));
+        }
+        let (path, bytes) = self.sources.first()?;
+        Some((path.as_path(), bytes.as_deref()?))
     }
     fn store(&mut self, bytes: Vec<u8>) -> io::Result<()> {
         let dir = self.path.parent().unwrap();
@@ -307,6 +323,196 @@ impl SurgeWorkspace {
         }
         lines.join("\n") + "\n"
     }
+    /// 展开主配置里的本地引用，并把本地模块规则合并进 [Rule] 后的完整配置文本。
+    /// `redact` 为 true 时隐藏私有链接的路径/参数与节点凭据。
+    pub fn render_final_config(&self, redact: bool) -> String {
+        let Some(d) = &self.draft else {
+            return String::new();
+        };
+        let Some((main_path, main_bytes)) = d.main_profile() else {
+            return String::new();
+        };
+        let Ok(main_text) = std::str::from_utf8(main_bytes) else {
+            return String::new();
+        };
+        let merged = self.render_sections(false, true);
+        let (overlay, main_rules) = merged
+            .strip_prefix("[Rule]\n")
+            .and_then(|s| s.split_once("\0\n"))
+            .unwrap_or(("", ""));
+        let host_file = main_path
+            .parent()
+            .and_then(|dir| fs::read_to_string(dir.join(HOST_FILE)).ok());
+        let host_include = format!("#!include {HOST_FILE}");
+        let mut out: Vec<String> = Vec::new();
+        let mut section = String::new();
+        for line in main_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                section = trimmed.to_ascii_lowercase();
+                out.push(line.to_string());
+                if section == "[rule]" {
+                    push_rule_block(&mut out, overlay, main_rules, self.detached());
+                }
+                continue;
+            }
+            if section == "[rule]" {
+                continue;
+            }
+            if section == "[host]" && trimmed == host_include {
+                if let Some(body) = host_file.as_deref().and_then(host_body) {
+                    out.push(format!(
+                        "# ===== 本地 Host 文件 {HOST_FILE}（展开自 #!include）====="
+                    ));
+                    out.extend(body.lines().map(String::from));
+                    continue;
+                }
+            }
+            out.push(line.to_string());
+        }
+        let text = out.join("\n") + "\n";
+        if redact { mask_config(&text) } else { text }
+    }
+}
+
+fn push_rule_block(out: &mut Vec<String>, overlay: &str, main_rules: &str, detached: bool) {
+    let overlay = overlay.trim_end_matches('\n');
+    let main_rules = main_rules.trim_end_matches('\n');
+    let mut any = false;
+    if !overlay.is_empty() {
+        out.push("# ===== 本地模块 SurgePilot.sgmodule（模块规则，优先于主配置）=====".into());
+        out.extend(overlay.lines().map(String::from));
+        any = true;
+    }
+    if !main_rules.is_empty() {
+        if any {
+            out.push(String::new());
+        }
+        out.push(
+            if detached {
+                "# ===== 独立规则文件 SurgePilot.dconf（展开自 #!include）====="
+            } else {
+                "# ===== 主配置规则 ====="
+            }
+            .into(),
+        );
+        out.extend(main_rules.lines().map(String::from));
+        any = true;
+    }
+    if any {
+        out.push(String::new());
+    }
+}
+
+fn host_body(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if !lines.next()?.trim().eq_ignore_ascii_case("[Host]") {
+        return None;
+    }
+    let rest = lines.collect::<Vec<_>>().join("\n");
+    if rest.trim().is_empty() {
+        return None;
+    }
+    Some(rest)
+}
+
+fn mask_config(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        out.push_str(&mask_credentials(&mask_urls(line)));
+        out.push('\n');
+    }
+    out
+}
+
+fn mask_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => {
+            let sensitive = !u.username().is_empty()
+                || u.password().is_some()
+                || u.query().is_some()
+                || u.fragment().is_some()
+                || !u.path().trim_matches('/').is_empty();
+            if sensitive {
+                format!("{}/…", u.origin().ascii_serialization())
+            } else {
+                raw.to_string()
+            }
+        }
+        Err(_) => "<私有链接已隐藏>".into(),
+    }
+}
+
+fn mask_urls(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &lower[i..];
+        let scheme_len = [("https://", 8), ("http://", 7)]
+            .into_iter()
+            .find(|(prefix, _)| rest.starts_with(prefix))
+            .map(|(_, len)| len);
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if let (Some(n), true) = (scheme_len, boundary) {
+            let mut end = i + n;
+            while end < bytes.len()
+                && !matches!(bytes[end], b' ' | b'\t' | b',' | b'"' | b'\'' | b'(' | b')')
+            {
+                end += 1;
+            }
+            out.push_str(&mask_url(&line[i..end]));
+            i = end;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn mask_credentials(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut hit = None;
+        for key in SECRET_KEYS {
+            if lower[i..].starts_with(key) {
+                let before_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'-'
+                        || bytes[i - 1] == b'_');
+                let eq = i + key.len();
+                if before_ok && bytes.get(eq) == Some(&b'=') {
+                    hit = Some(eq);
+                    break;
+                }
+            }
+        }
+        if let Some(eq) = hit {
+            let mut end = eq + 1;
+            while end < bytes.len() && bytes[end] != b',' && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            out.push_str(&line[i..=eq]);
+            if end > eq + 1 {
+                out.push_str("***");
+            }
+            i = end;
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 impl SurgeWorkspace {
     pub(super) fn insertion_index(&self, clean: &str, kind: RuleType) -> usize {
@@ -487,5 +693,103 @@ mod tests {
         let mut w = load(&d);
         w.save_draft_only().unwrap();
         assert!(!d.path().join("SurgePilot.sgmodule").exists());
+    }
+    const FINAL_MAIN: &str = "[General]\nencrypted-dns-server = https://1.1.1.1/dns-query\n[Proxy]\nNode = ss, 1.2.3.4, 443, password=topsecret, obfs=http\n#!include https://user:pw@sub.example.com/link?token=abc\n[Proxy Group]\nProxy = select, url=http://www.gstatic.com/generate_204, interval=300\n[Rule]\n#!include SurgePilot.dconf\n\n[Host]\n#!include SurgePilot-Host.dconf\n#!include https://lists.example.com/hosts.txt?key=xyz\n[URL Rewrite]\n^https?://(www.)?(g|google).cn http://www.google.com 302\n";
+    const FINAL_DCONF: &str = "[Rule]\n# 本地优先\nRULE-SET,LAN,DIRECT\nDOMAIN-SUFFIX,hf.co,小飞象,extended-matching\nRULE-SET,https://rules.example.com/set.list?token=s,AI\nFINAL,Proxy,dns-failed\n";
+    const FINAL_HOST: &str =
+        "[Host]\n# 本地映射\n*.example.org = server:223.5.5.5\nexample.org = server:223.5.5.5\n";
+    fn final_setup() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("AI.conf"), FINAL_MAIN).unwrap();
+        fs::write(d.path().join("SurgePilot.dconf"), FINAL_DCONF).unwrap();
+        fs::write(d.path().join("SurgePilot-Host.dconf"), FINAL_HOST).unwrap();
+        fs::write(
+            d.path().join("SurgePilot.sgmodule"),
+            "#!name=Surge Pilot 路由覆写\n[Rule]\nDOMAIN-SUFFIX,github.com,XFX # 域名快捷分流\n# surge-pilot-disabled: DOMAIN,off.example.com,DIRECT\n",
+        )
+        .unwrap();
+        d
+    }
+    #[test]
+    fn final_config_merges_local_sources() {
+        let d = final_setup();
+        let w = load(&d);
+        assert!(w.detached());
+        let expected = "[General]\nencrypted-dns-server = https://1.1.1.1/dns-query\n[Proxy]\nNode = ss, 1.2.3.4, 443, password=topsecret, obfs=http\n#!include https://user:pw@sub.example.com/link?token=abc\n[Proxy Group]\nProxy = select, url=http://www.gstatic.com/generate_204, interval=300\n[Rule]\n# ===== 本地模块 SurgePilot.sgmodule（模块规则，优先于主配置）=====\nDOMAIN-SUFFIX,github.com,XFX # 域名快捷分流\n# surge-pilot-disabled: DOMAIN,off.example.com,DIRECT\n\n# ===== 独立规则文件 SurgePilot.dconf（展开自 #!include）=====\n# 本地优先\nRULE-SET,LAN,DIRECT\nDOMAIN-SUFFIX,hf.co,小飞象,extended-matching\nRULE-SET,https://rules.example.com/set.list?token=s,AI\nFINAL,Proxy,dns-failed\n\n[Host]\n# ===== 本地 Host 文件 SurgePilot-Host.dconf（展开自 #!include）=====\n# 本地映射\n*.example.org = server:223.5.5.5\nexample.org = server:223.5.5.5\n#!include https://lists.example.com/hosts.txt?key=xyz\n[URL Rewrite]\n^https?://(www.)?(g|google).cn http://www.google.com 302\n";
+        assert_eq!(w.render_final_config(false), expected);
+    }
+    #[test]
+    fn final_config_redacts_private_links_and_credentials() {
+        let d = final_setup();
+        let w = load(&d);
+        let out = w.render_final_config(true);
+        for secret in [
+            "topsecret",
+            "user:pw",
+            "sub.example.com/link",
+            "token=abc",
+            "generate_204",
+            "token=s",
+            "set.list",
+            "key=xyz",
+        ] {
+            assert!(!out.contains(secret), "泄露了 {secret}:\n{out}");
+        }
+        for kept in [
+            "encrypted-dns-server = https://1.1.1.1/…",
+            "password=***",
+            "#!include https://sub.example.com/…",
+            "url=http://www.gstatic.com/…",
+            "RULE-SET,https://rules.example.com/…,AI",
+            "#!include https://lists.example.com/…",
+            "http://www.google.com 302",
+            "DOMAIN-SUFFIX,github.com,XFX # 域名快捷分流",
+            "*.example.org = server:223.5.5.5",
+        ] {
+            assert!(out.contains(kept), "缺少 {kept}:\n{out}");
+        }
+    }
+    #[test]
+    fn final_config_reflects_edits_and_missing_host() {
+        let d = final_setup();
+        fs::remove_file(d.path().join("SurgePilot-Host.dconf")).unwrap();
+        let mut w = load(&d);
+        let out = w.render_final_config(false);
+        assert!(out.contains("[Host]\n#!include SurgePilot-Host.dconf\n"));
+        w.toggle_rule(1);
+        w.upsert_rule("new.example.com", RuleType::DomainSuffix, "Proxy", "");
+        let out = w.render_final_config(false);
+        assert!(out.contains("# surge-pilot-disabled: DOMAIN-SUFFIX,github.com,XFX"));
+        assert!(out.contains("DOMAIN-SUFFIX,new.example.com,Proxy,extended-matching"));
+    }
+    #[test]
+    fn final_config_without_draft_or_module() {
+        let d = final_setup();
+        let inline = load(&setup());
+        let out = inline.render_final_config(false);
+        assert!(out.contains("[Rule]\n# ===== 本地模块 SurgePilot.sgmodule"));
+        assert!(out.contains("# ===== 主配置规则 =====\nRULE-SET,LAN,DIRECT"));
+        assert!(!out.contains("独立规则文件"));
+        fs::remove_file(d.path().join("SurgePilot.sgmodule")).unwrap();
+        let no_mod = load(&d).render_final_config(false);
+        assert!(!no_mod.contains("本地模块"));
+        assert!(no_mod.contains("[Rule]\n# ===== 独立规则文件"));
+        fs::create_dir_all(d.path().join("private")).unwrap();
+        fs::write(d.path().join("private/AI.draft.json"), "broken").unwrap();
+        assert_eq!(load(&d).render_final_config(false), "");
+    }
+    #[test]
+    fn redacts_only_private_urls() {
+        let line = "Proxy = select, url=http://www.gstatic.com/generate_204, x=https://a.org, y=https://u:p@b.org/";
+        assert_eq!(
+            mask_urls(line),
+            "Proxy = select, url=http://www.gstatic.com/…, x=https://a.org, y=https://b.org/…"
+        );
+        assert_eq!(
+            mask_credentials(
+                "N = ss, 1.2.3.4, 443, encrypt-method=aes-128-gcm, password=abc, obfs-password=x, psk=, token=t"
+            ),
+            "N = ss, 1.2.3.4, 443, encrypt-method=aes-128-gcm, password=***, obfs-password=***, psk=, token=***"
+        );
     }
 }
