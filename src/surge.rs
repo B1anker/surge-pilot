@@ -1,5 +1,11 @@
+pub mod backups;
 pub mod hosts;
 pub mod resources;
+pub use backups::{
+    BackupEntry, BackupInspection, BackupKind, DiffFileStatus, DiffLineKind,
+    create_surge_backup_with_note, delete_backup, diff_backup_against_live, list_backups,
+    prune_old_auto_backups, read_backup_file_preview, restore_backup_to_live,
+};
 pub use resources::{
     ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
     fetch_external_resources_with_groups, format_compact_count, load_resource_preview,
@@ -1775,76 +1781,6 @@ pub fn build_rule_hits_index(usage: &[RuleUsageStat]) -> HashMap<(RuleType, Stri
         }
     }
     map
-}
-
-#[derive(Clone, Debug)]
-pub struct BackupEntry {
-    pub name: String,
-    pub path: PathBuf,
-    pub file_count: usize,
-}
-
-pub fn list_backups() -> Vec<BackupEntry> {
-    let dirs = [
-        support().join("backups"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("backups"),
-    ];
-    let mut list = Vec::new();
-    for dir in dirs {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    let name = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("backup")
-                        .to_string();
-                    let file_count = fs::read_dir(&p).map(|rd| rd.count()).unwrap_or(0);
-                    list.push(BackupEntry {
-                        name,
-                        path: p,
-                        file_count,
-                    });
-                }
-            }
-        }
-    }
-    list.sort_by(|a, b| b.name.cmp(&a.name));
-    list
-}
-
-pub fn create_surge_backup() -> Result<String, String> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let src = PathBuf::from(&home).join("Library/Application Support/Surge/Profiles");
-    if !src.is_dir() {
-        return Err("未找到 Surge Profiles 目录".to_string());
-    }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let name = format!("Profiles_snapshot_{ts}");
-    let dst = support().join("backups").join(&name);
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&dst)
-        .map_err(|e| e.to_string())?;
-
-    let status = Command::new("cp")
-        .arg("-R")
-        .arg(format!("{}/", src.display()))
-        .arg(&dst)
-        .status()
-        .map_err(|e| format!("复制备份失败: {e}"))?;
-
-    if status.success() {
-        Ok(name)
-    } else {
-        Err("cp 命令执行失败".to_string())
-    }
 }
 
 fn extract_host(raw: &str) -> String {

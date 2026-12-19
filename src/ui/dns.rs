@@ -200,6 +200,14 @@ impl Panel {
         self.staged.as_ref().or_else(|| self.data.as_ref().ok())
     }
 
+    pub(super) fn reload_from_disk(&mut self) {
+        self.data = Hosts::load();
+        self.staged = None;
+        self.draft_history.clear();
+        self.selected.clear();
+        self.confirm = false;
+    }
+
     pub(super) fn has_draft(&self) -> bool {
         match (&self.staged, &self.data) {
             (Some(s), Ok(d)) => s.text != d.text,
@@ -697,6 +705,7 @@ impl SurgePilotApp {
             let _ = this.update(cx, move |app, cx| {
                 app.busy = false;
                 app.backups = backups;
+                app.backups_panel.invalidate_caches();
                 match res {
                     Ok(v) => {
                         if undo {
