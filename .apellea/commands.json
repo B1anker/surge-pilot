@@ -1,0 +1,33 @@
+{
+  "commands": [
+    {
+      "name": "run",
+      "script": [
+        "sh",
+        "-c",
+        "set -eu; [ -f \"$HOME/.cargo/env\" ] && . \"$HOME/.cargo/env\"; export PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; cargo build --locked; bin=\"$PWD/target/debug/surge-pilot\"; for arg in \"$@\"; do [ \"$arg\" = \"--check-live\" ] && exec \"$bin\" \"$@\"; done; pkill -f \"^$bin([[:space:]]|$)\" 2>/dev/null || true; nohup \"$bin\" \"$@\" >/dev/null 2>&1 </dev/null & echo \"Surge Pilot 已启动 (PID $!): $bin $*\"",
+        "_"
+      ],
+      "about": "增量编译并在后台重启 Surge Pilot 桌面实例",
+      "help": "增量执行 cargo build --locked，自动关闭当前工作树旧实例并在后台启动最新版 Surge Pilot 桌面窗口。不带参数默认进入路由规则页；可附加 --subscriptions、--backups、--hosts 直达对应子页，或附加 --check-live 前台执行只读线上校验。",
+      "options": [
+        {
+          "value": "--subscriptions",
+          "about": "启动后直接打开「订阅与规则集」页"
+        },
+        {
+          "value": "--backups",
+          "about": "启动后直接打开「草稿与配置备份」页"
+        },
+        {
+          "value": "--hosts",
+          "about": "启动后直接打开「DNS 与 Host」页"
+        },
+        {
+          "value": "--check-live",
+          "about": "前台执行只读线上配置校验（不启动窗口）"
+        }
+      ]
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+mod backups;
 mod dns;
 mod routes;
 pub mod style;
@@ -9,12 +10,12 @@ use crate::surge::{
     AppTrafficGroup, BackupEntry, ChangeItem, DnsLatencyReport, ExternalResource,
     HourlyTrafficReport, OverrideRule, PolicyGroup, ProcessTrafficBreakdown, RecentTrafficSnapshot,
     RouteExplain, RuleType, RuleUsageStat, SERVICE_BUNDLES, SurgeWorkspace, TrafficStatDb,
-    TrafficSummary, TrafficWindow, build_rule_hits_index, create_surge_backup,
-    display_process_name, explain_domain_via_cli, fetch_dns_latency,
-    fetch_external_resources_with_groups, fetch_hourly_traffic, fetch_live_traffic_snapshot,
-    fetch_process_host_breakdown, fetch_rule_usage, fetch_traffic_stat_db, fetch_traffic_summary,
-    format_bytes, format_rate, has_surge_cli, list_backups, normalize_input, rule_has_flag,
-    rule_process_value, set_rule_flag, test_policy_group_latency, update_all_external_resources,
+    TrafficSummary, TrafficWindow, build_rule_hits_index, display_process_name,
+    explain_domain_via_cli, fetch_dns_latency, fetch_external_resources_with_groups,
+    fetch_hourly_traffic, fetch_live_traffic_snapshot, fetch_process_host_breakdown,
+    fetch_rule_usage, fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
+    has_surge_cli, list_backups, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
+    test_policy_group_latency, update_all_external_resources,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
@@ -152,6 +153,7 @@ pub struct SurgePilotApp {
     focus_handle: FocusHandle,
     dns: dns::Panel,
     subs: subscriptions::Panel,
+    backups_panel: backups::Panel,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -459,6 +461,8 @@ impl SurgePilotApp {
 
         let (dns, dns_sub) = dns::Panel::new(window, cx);
         let (subs, subs_sub) = subscriptions::Panel::new(&external_resources, window, cx);
+        let (backups_panel, backups_sub) =
+            backups::Panel::new(&backups, &workspace.active_profile_name, window, cx);
         let blocked = workspace.error.is_some();
         let status_message = workspace.error.clone().unwrap_or_else(|| {
             if !workspace.is_draft_mode {
@@ -478,6 +482,7 @@ impl SurgePilotApp {
             focus_handle,
             dns,
             subs,
+            backups_panel,
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -485,6 +490,8 @@ impl SurgePilotApp {
                 ActiveView::Dns
             } else if std::env::args().any(|s| s == "--subscriptions") {
                 ActiveView::Subscriptions
+            } else if std::env::args().any(|s| s == "--backups") {
+                ActiveView::ChangesAndBackups
             } else {
                 ActiveView::Routes
             },
@@ -572,7 +579,17 @@ impl SurgePilotApp {
             is_dark: false,
             surge_cli_ready,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
-            _subscriptions: vec![sub1, sub2, sub3, sub4, sub5, sub6, dns_sub, subs_sub],
+            _subscriptions: vec![
+                sub1,
+                sub2,
+                sub3,
+                sub4,
+                sub5,
+                sub6,
+                dns_sub,
+                subs_sub,
+                backups_sub,
+            ],
         };
         app.rebuild_render_caches();
         app.ensure_apps_scanned(cx);
@@ -1146,6 +1163,7 @@ impl SurgePilotApp {
             let _ = this.update(cx, move |app, cx| {
                 app.busy = false;
                 app.backups = backups;
+                app.backups_panel.invalidate_caches();
                 match result {
                     Ok(routes) => {
                         app.workspace = candidate;
@@ -1436,15 +1454,7 @@ impl SurgePilotApp {
     }
 
     fn create_backup_now(&mut self, cx: &mut Context<Self>) {
-        match create_surge_backup() {
-            Ok(name) => {
-                self.backups = list_backups();
-                self.set_status(format!("已创建新快照备份：{name}"), false, cx);
-            }
-            Err(e) => {
-                self.set_status(format!("创建备份失败: {e}"), true, cx);
-            }
-        }
+        self.create_backup_with_optional_note("", cx);
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2343,6 +2353,7 @@ impl SurgePilotApp {
         let raw_query = self.search_input.read(cx).value().trim().to_string();
         let dns_query = self.dns.query.read(cx).value().trim().to_string();
         let subs_query = self.subs.query.read(cx).value().trim().to_string();
+        let backups_query = self.backups_panel.query.read(cx).value().trim().to_string();
 
         let (crumb_parent, crumb_current) = match self.active_view {
             ActiveView::Routes => ("路由", "个人分流规则"),
@@ -2520,6 +2531,60 @@ impl SurgePilotApp {
                     )
                 })
                 .when(subs_query.is_empty(), |el| el.child(kbd_badge("⌘K", p)))
+                .into_any_element(),
+            ActiveView::ChangesAndBackups => h_flex()
+                .flex_1()
+                .max_w(px(400.))
+                .h(px(30.))
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(if !backups_query.is_empty() {
+                    p.accent.opacity(0.6)
+                } else {
+                    p.border_strong
+                })
+                .bg(p.surface_subtle)
+                .child(Icon::new(IconName::Search).size(px(13.5)).text_color(
+                    if !backups_query.is_empty() {
+                        p.accent
+                    } else {
+                        p.fg_muted
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.backups_panel.query).appearance(false)),
+                )
+                .when(!backups_query.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id("tb-clear-bk-search")
+                            .test_support()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(p.surface_hover)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(p.fg_muted)
+                            .hover(move |s| s.text_color(p.fg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.backups_panel
+                                    .query
+                                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(10.))),
+                    )
+                })
+                .when(backups_query.is_empty(), |el| el.child(kbd_badge("⌘K", p)))
                 .into_any_element(),
             _ => h_flex()
                 .id("tb-jump-search")
@@ -2829,30 +2894,80 @@ impl SurgePilotApp {
                         )
                     })
                     .when(self.active_view == ActiveView::ChangesAndBackups, |el| {
+                        let priv_on = self.backups_panel.privacy_mode;
                         el.child(
                             h_flex()
-                                .id("tb-new-backup")
+                                .id("tb-backups-privacy")
                                 .test_support()
                                 .h(px(30.))
                                 .px_2p5()
                                 .rounded_lg()
                                 .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.surface)
+                                .border_color(if priv_on {
+                                    p.border_strong
+                                } else {
+                                    p.warning.opacity(0.6)
+                                })
+                                .bg(if priv_on {
+                                    p.surface
+                                } else {
+                                    p.warning.opacity(0.12)
+                                })
                                 .items_center()
                                 .gap_1p5()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.fg)
+                                .text_color(if priv_on { p.fg } else { p.warning })
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                                .hover(move |s| {
+                                    s.bg(if priv_on {
+                                        p.surface_hover
+                                    } else {
+                                        p.warning.opacity(0.18)
+                                    })
+                                    .border_color(if priv_on { p.accent } else { p.warning })
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_backups_privacy(cx);
+                                }))
+                                .child(
+                                    Icon::new(if priv_on {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    })
+                                    .size(px(12.))
+                                    .text_color(if priv_on { p.accent } else { p.warning }),
+                                )
+                                .child(if priv_on {
+                                    "隐私保护"
+                                } else {
+                                    "明文预览"
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .id("tb-new-backup")
+                                .test_support()
+                                .h(px(30.))
+                                .px_3()
+                                .rounded_lg()
+                                .bg(p.primary_bg())
+                                .text_color(p.accent_fg)
+                                .shadow(p.accent_shadows())
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.primary_bg_hover()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.create_backup_now(cx);
                                 }))
                                 .child(
                                     Icon::new(IconName::GalleryVerticalEnd)
                                         .size(px(12.))
-                                        .text_color(p.accent),
+                                        .text_color(p.accent_fg),
                                 )
                                 .child("创建快照备份"),
                         )
@@ -3481,6 +3596,9 @@ impl Render for SurgePilotApp {
                 } else if this.active_view == ActiveView::Subscriptions {
                     let h = this.subs.query.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
+                } else if this.active_view == ActiveView::ChangesAndBackups {
+                    let h = this.backups_panel.query.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
                 } else {
                     this.switch_view(ActiveView::Routes, cx);
                     let h = this.search_input.read(cx).focus_handle(cx);
@@ -3517,6 +3635,15 @@ impl Render for SurgePilotApp {
                         }
                     }
                     cx.notify();
+                } else if this.active_view == ActiveView::ChangesAndBackups {
+                    this.backups_panel.inspector_open = !this.backups_panel.inspector_open;
+                    if this.backups_panel.inspector_open {
+                        if let Some(sel) = this.current_selected_backup().cloned() {
+                            let prof = this.workspace.active_profile_name.clone();
+                            this.backups_panel.ensure_diff_loaded(&sel, &prof);
+                        }
+                    }
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
@@ -3533,6 +3660,21 @@ impl Render for SurgePilotApp {
                 } else if this.active_view == ActiveView::Subscriptions && this.subs.inspector_open
                 {
                     this.subs.inspector_open = false;
+                } else if this.active_view == ActiveView::ChangesAndBackups {
+                    if this.backups_panel.note_composer_open {
+                        this.backups_panel.note_composer_open = false;
+                    } else if this.backups_panel.confirm_restore
+                        || this.backups_panel.confirm_delete
+                        || this.backups_panel.confirm_prune
+                    {
+                        this.backups_panel.confirm_restore = false;
+                        this.backups_panel.confirm_delete = false;
+                        this.backups_panel.confirm_prune = false;
+                    } else if this.backups_panel.inspector_open {
+                        this.backups_panel.inspector_open = false;
+                    } else {
+                        window.focus(&this.focus_handle, cx);
+                    }
                 } else if this.inspector_open {
                     this.set_inspector_open(false, cx);
                 } else {
