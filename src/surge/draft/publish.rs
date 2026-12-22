@@ -1,3 +1,4 @@
+mod subscription;
 use super::*;
 type Result<T> = std::result::Result<T, String>;
 trait Backend {

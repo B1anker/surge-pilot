@@ -1,10 +1,8 @@
 use super::style::{Palette, animated_panel, card, color_dot, spinning_icon};
 use super::*;
 use crate::surge::{
-    ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
-    fetch_external_resources_with_groups, format_bytes, format_compact_count,
-    load_resource_preview, now_unix_secs, open_in_editor, reveal_in_finder,
-    update_single_external_resource,
+    ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState, format_bytes,
+    format_compact_count, load_resource_preview, now_unix_secs, open_in_editor, reveal_in_finder,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -53,6 +51,8 @@ pub(super) struct Panel {
     pub tab: ResourceTab,
     pub sort: ResourceSort,
     pub query: Entity<InputState>,
+    pub replacement: Option<(String, Entity<InputState>)>,
+    replacing: bool,
     pub selected_id: Option<String>,
     pub select_seq: u64,
     pub inspector_open: bool,
@@ -88,6 +88,8 @@ impl Panel {
             tab: ResourceTab::All,
             sort: ResourceSort::Default,
             query,
+            replacement: None,
+            replacing: false,
             selected_id,
             select_seq: 1,
             inspector_open: true,
@@ -154,6 +156,7 @@ impl Panel {
 impl SurgePilotApp {
     pub(super) fn select_subscription_resource(&mut self, id: String, cx: &mut Context<Self>) {
         if self.subs.selected_id.as_deref() != Some(id.as_str()) {
+            self.subs.replacement = None;
             self.subs.selected_id = Some(id.clone());
             self.subs.select_seq = self.subs.select_seq.wrapping_add(1);
             self.subs.preview_tab = InspectorPreviewTab::Structured;
@@ -203,53 +206,260 @@ impl SurgePilotApp {
     }
 
     pub(super) fn refresh_single_resource(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.subs.updating_ids.contains(&id) {
+        if let Some(resource) = self.external_resources.iter().find(|r| r.id == id).cloned() {
+            self.start_resource_update(Some(resource), cx);
+        }
+    }
+
+    pub(super) fn start_resource_update(
+        &mut self,
+        resource: Option<ExternalResource>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.subs.replacing {
             return;
         }
-        let Some(resource) = self.external_resources.iter().find(|r| r.id == id).cloned() else {
+        if self.ext_loading || (resource.is_none() && !self.subs.updating_ids.is_empty()) {
+            self.set_status("正在更新资源，请稍后再试", true, cx);
             return;
-        };
-        self.subs.updating_ids.insert(id.clone());
-        self.subs.item_errors.remove(&id);
+        }
+        if let Some(r) = &resource {
+            if !self.subs.updating_ids.insert(r.id.clone()) {
+                return;
+            }
+        } else {
+            self.ext_loading = true;
+        }
         cx.notify();
-
         let profile = self.workspace.active_profile_name.clone();
         let groups = self.workspace.groups.clone();
-        let res_for_bg = resource.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = update_single_external_resource(&res_for_bg);
-            let list = if result.is_ok() {
-                Some(fetch_external_resources_with_groups(&profile, &groups))
-            } else {
-                None
-            };
-            (result, list)
+            let result = update_external_resources(resource.as_ref(), &profile, &groups);
+            (resource, result)
         });
-
         cx.spawn(async move |this, cx| {
-            let (result, refreshed_list) = task.await;
+            let (resource, result) = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.subs.updating_ids.remove(&id);
+                if let Some(r) = &resource {
+                    app.subs.updating_ids.remove(&r.id);
+                } else {
+                    app.ext_loading = false;
+                }
                 match result {
-                    Ok(msg) => {
-                        app.subs.item_errors.remove(&id);
-                        if let Some(list) = refreshed_list {
-                            app.external_resources = list;
+                    Ok(update) => {
+                        if let Some(r) = resource {
+                            app.subs.item_errors.remove(&r.id);
+                            // Concurrent single updates must not overwrite each other's rows.
+                            if let Some(row) = app
+                                .external_resources
+                                .iter_mut()
+                                .find(|item| item.id == r.id)
+                                && let Some(new) =
+                                    update.list.into_iter().find(|item| item.id == r.id)
+                            {
+                                *row = new;
+                            }
+                        } else {
+                            app.subs.item_errors.retain(|id, _| {
+                                !update
+                                    .list
+                                    .iter()
+                                    .any(|r| &r.id == id && !r.is_local && r.cli_key.is_some())
+                            });
+                            app.external_resources = update.list;
                         }
+                        let has_issues = !update.issues.is_empty();
+                        app.subs.item_errors.extend(update.issues);
                         app.subs.invalidate_preview();
                         if let Some(sel) = app.current_selected_resource().cloned() {
                             app.subs.ensure_preview_loaded(&sel);
                         }
-                        app.set_status(msg, false, cx);
+                        app.set_status(update.message, has_issues, cx);
                     }
                     Err(err) => {
-                        app.subs.item_errors.insert(id.clone(), err.clone());
-                        app.set_status(format!("更新 {} 失败：{err}", resource.title), true, cx);
+                        let message = if let Some(r) = resource {
+                            app.subs.item_errors.insert(r.id, err.clone());
+                            format!("更新异常 · {}：{err}", r.title)
+                        } else {
+                            format!("更新订阅/规则集失败：{err}")
+                        };
+                        app.set_status(message, true, cx);
                     }
                 }
             });
         })
         .detach();
+    }
+
+    fn confirm_subscription_replacement(&mut self, cx: &mut Context<Self>) {
+        let Some((id, input)) = &self.subs.replacement else {
+            return;
+        };
+        let Some(r) = self.current_selected_resource().filter(|r| &r.id == id) else {
+            return;
+        };
+        if self.busy || self.ext_loading || !self.subs.updating_ids.is_empty() {
+            self.set_status("请等待当前操作完成", true, cx);
+            return;
+        }
+        if self.dns.has_draft() {
+            self.set_status("请先保存或放弃 Host 草稿", true, cx);
+            return;
+        }
+        let old = r.raw_source.clone();
+        let id = id.clone();
+        let new = input.read(cx).value().trim().to_owned();
+        let mut candidate = self.workspace.clone();
+        self.busy = true;
+        self.subs.replacing = true;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let result = candidate.replace_subscription(&old, &new).map(|_| {
+                candidate.groups = crate::surge::get_live_policy_groups();
+                let list = fetch_external_resources_with_groups(
+                    &candidate.active_profile_name,
+                    &candidate.groups,
+                );
+                let selected = list
+                    .iter()
+                    .find(|r| r.source_kind == ResourceSourceKind::Include && r.raw_source == new)
+                    .map(|r| r.id.clone());
+                (list, selected)
+            });
+            (candidate, result, list_backups())
+        });
+        cx.spawn(async move |this, cx| {
+            let (candidate, result, backups) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                app.subs.replacing = false;
+                app.backups = backups;
+                app.backups_panel.invalidate_caches();
+                match result {
+                    Err(reason) => {
+                        if candidate.error.is_some() {
+                            app.saved.error = candidate.error.clone();
+                            app.workspace.error = candidate.error;
+                        }
+                        app.set_status(reason, true, cx);
+                    }
+                    Ok((list, selected)) => {
+                        app.workspace.sync_subscription_baseline(&candidate);
+                        app.saved.sync_subscription_baseline(&candidate);
+                        if !app.dns.has_draft() {
+                            app.dns.reload_from_disk();
+                        }
+                        app.subs.replacement = None;
+                        app.subs.item_errors.remove(&id);
+                        app.subs.revealed_ids.clear();
+                        app.subs.privacy_mode = true;
+                        app.subs.invalidate_preview();
+                        app.external_resources = list;
+                        if app.subs.selected_id.as_ref() == Some(&id) {
+                            app.subs.selected_id = selected;
+                        }
+                        if let Some(r) = app.current_selected_resource().cloned() {
+                            app.subs.ensure_preview_loaded(&r);
+                        }
+                        app.set_status("已替换订阅链接并重载配置", false, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn replacement_control(
+        &self,
+        r: &ExternalResource,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.subs.replacing {
+            return div()
+                .text_xs()
+                .text_color(p.accent)
+                .child("正在备份、校验并重载配置…")
+                .into_any_element();
+        }
+        let id = r.id.clone();
+        let Some((_, input)) = self
+            .subs
+            .replacement
+            .as_ref()
+            .filter(|(target, _)| target == &id)
+        else {
+            return div()
+                .id("insp-replace-link")
+                .test_support()
+                .text_xs()
+                .text_color(p.accent)
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child("替换链接")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if app.workspace.is_draft_mode || app.workspace.error.is_some() {
+                        app.set_status("草稿或只读模式下不能替换订阅", true, cx);
+                        return;
+                    }
+                    let input =
+                        cx.new(|cx| InputState::new(window, cx).placeholder("粘贴新的订阅链接"));
+                    input.update(cx, |state, cx| state.set_masked(true, window, cx));
+                    window.focus(&input.read(cx).focus_handle(cx), cx);
+                    app.subs.replacement = Some((id.clone(), input));
+                    cx.notify();
+                }))
+                .into_any_element();
+        };
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.border)
+            .child(Input::new(input).mask_toggle())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.fg_secondary)
+                    .whitespace_normal()
+                    .child("确认后将备份主配置，替换此链接并重载 Surge。"),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_3()
+                    .text_xs()
+                    .child(
+                        div()
+                            .id("insp-cancel-replace")
+                            .test_support()
+                            .cursor_pointer()
+                            .text_color(p.fg_secondary)
+                            .child("取消")
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.subs.replacement = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("insp-confirm-replace")
+                            .test_support()
+                            .cursor_pointer()
+                            .bg(p.accent)
+                            .text_color(p.accent_fg)
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .child("确认替换")
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.confirm_subscription_replacement(cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn copy_resource_source(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -711,7 +921,7 @@ impl SurgePilotApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.danger)
-                                                .child(format!("{failed_count} 项拉取失败")),
+                                                .child(format!("{failed_count} 项更新异常")),
                                         ),
                                 )
                             })
@@ -1087,7 +1297,7 @@ impl SurgePilotApp {
             .count();
         let footer_summary = if failed_in_view > 0 {
             format!(
-                "共 {} 项 · {} 项拉取失败（可点击重试）",
+                "共 {} 项 · {} 项更新异常（可点击重试）",
                 filtered.len(),
                 failed_in_view
             )
@@ -1672,6 +1882,11 @@ impl SurgePilotApp {
         let is_masked = self.subs.is_masked_for(&r.id);
         let display_source = r.display_source(is_masked);
 
+        let editing_link = self
+            .subs
+            .replacement
+            .as_ref()
+            .is_some_and(|(id, _)| id == &r.id);
         let rid_eye = r.id.clone();
         let rid_copy = r.id.clone();
         let rid_finder = r.id.clone();
@@ -1815,6 +2030,7 @@ impl SurgePilotApp {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.subs.replacement = None;
                                         this.subs.inspector_open = false;
                                         cx.notify();
                                     }))
@@ -1842,6 +2058,7 @@ impl SurgePilotApp {
                                     // Conditional Failed / Stale banner (compact!)
                                     .when_some(
                                         match &st {
+                                            _ if editing_link => None,
                                             ResourceSyncState::Failed { message } => {
                                                 Some((true, message.clone()))
                                             }
@@ -1891,7 +2108,7 @@ impl SurgePilotApp {
                                                                             .text_color(col)
                                                                             .truncate()
                                                                             .child(if is_err {
-                                                                                "拉取失败".to_string()
+                                                                                "更新异常".to_string()
                                                                             } else {
                                                                                 msg.clone()
                                                                             }),
@@ -2062,11 +2279,15 @@ impl SurgePilotApp {
                                                             ),
                                                     ),
                                             )
+                                            .when(r.source_kind == ResourceSourceKind::Include && !r.is_local, |el| {
+                                                el.child(self.replacement_control(r, p, cx))
+                                            })
                                             // Primary Single-Resource Update Button
                                             .child(
                                                 h_flex()
                                                     .id("insp-update-one")
                                                     .test_support()
+                                                    .when(editing_link, |el| el.hidden())
                                                     .w_full()
                                                     .py_2()
                                                     .rounded_lg()
