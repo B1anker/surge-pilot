@@ -9,8 +9,7 @@ pub use backups::{
 pub use resources::{
     ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
     fetch_external_resources_with_groups, format_compact_count, load_resource_preview,
-    now_unix_secs, open_in_editor, reveal_in_finder, update_all_external_resources,
-    update_single_external_resource,
+    now_unix_secs, open_in_editor, reveal_in_finder, update_external_resources,
 };
 use std::collections::HashMap;
 use std::fs;

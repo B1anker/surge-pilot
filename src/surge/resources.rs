@@ -118,7 +118,7 @@ struct RawExternalList {
     defines: Vec<RawExternalDefine>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct RawExternalDefine {
     #[serde(default)]
     key: String,
@@ -707,16 +707,7 @@ pub fn fetch_external_resources_with_groups(
     let cache_dir = surge_external_cache_dir();
     let now_ts = now_unix_secs();
 
-    let raw_json = if has_surge_cli() {
-        Command::new(SURGE_CLI_PATH)
-            .args(["external-resource", "list", "--raw"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-    } else {
-        None
-    };
+    let raw_json = read_external_list();
 
     let hits = fetch_ruleset_hit_counts();
 
@@ -1091,70 +1082,186 @@ pub(crate) fn build_external_resources(
     items
 }
 
-pub fn update_all_external_resources() -> Result<String, String> {
-    if !has_surge_cli() {
-        return Err("未找到 surge-cli".to_string());
-    }
+fn read_external_list() -> Option<String> {
     let output = Command::new(SURGE_CLI_PATH)
-        .args(["external-resource", "update", "all"])
+        .args(["external-resource", "list", "--raw"])
         .output()
-        .map_err(|e| format!("更新失败: {e}"))?;
-    if output.status.success() {
-        Ok("已触发 Surge 更新全部外部订阅与规则集".to_string())
-    } else {
-        Err(extract_cli_error(
-            &output.stdout,
-            &output.stderr,
-            "更新外部资源失败",
-        ))
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    String::from_utf8(output.stdout).ok()
 }
 
-pub fn update_single_external_resource(resource: &ExternalResource) -> Result<String, String> {
-    if !has_surge_cli() {
-        return Err("未找到 surge-cli，无法联网更新".to_string());
+pub struct ResourceUpdate {
+    pub list: Vec<ExternalResource>,
+    pub issues: HashMap<String, String>,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct UpdateCheck {
+    issues: HashMap<String, String>,
+    failed: usize,
+}
+
+impl UpdateCheck {
+    fn pending(&self) -> usize {
+        self.issues.len() - self.failed
     }
-    if let Some(key) = resource.cli_key.as_deref().filter(|k| !k.is_empty()) {
-        let output = Command::new(SURGE_CLI_PATH)
-            .args(["external-resource", "update", key])
-            .output()
-            .map_err(|e| format!("执行 surge-cli 失败: {e}"))?;
-        if output.status.success() {
-            return Ok(format!("已更新 {}", resource.title));
+
+    fn summary(&self, total: usize) -> String {
+        match (self.failed, self.pending()) {
+            (0, 0) => format!("已更新 {total} 项外部资源"),
+            (0, n) => format!("{n} 项未确认更新，请查看标记的资源"),
+            (n, 0) => format!("{n} 项更新失败，请查看标记的资源"),
+            (n, m) => format!("{n} 项更新失败，{m} 项未确认"),
         }
-        return Err(extract_cli_error(
-            &output.stdout,
-            &output.stderr,
-            "单条外部资源拉取失败",
-        ));
-    }
-
-    // `#!include` managed airport subscription: try `managed-profile update`, fallback to `reload`
-    let output = Command::new(SURGE_CLI_PATH)
-        .args(["reload"])
-        .output()
-        .map_err(|e| format!("执行 surge-cli 失败: {e}"))?;
-    if output.status.success() {
-        Ok(format!("已重新加载配置并同步 {}", resource.title))
-    } else {
-        Err(extract_cli_error(
-            &output.stdout,
-            &output.stderr,
-            "重新加载订阅失败",
-        ))
     }
 }
 
-fn extract_cli_error(stdout: &[u8], stderr: &[u8], fallback: &str) -> String {
-    let err = String::from_utf8_lossy(stderr).trim().to_string();
-    if !err.is_empty() {
-        return err;
+fn check_updates(
+    targets: &[RawExternalDefine],
+    latest: &[RawExternalDefine],
+) -> Result<UpdateCheck, String> {
+    let mut check = UpdateCheck::default();
+    for old in targets {
+        let new = latest
+            .iter()
+            .find(|d| d.key == old.key && d.path == old.path)
+            .ok_or("更新后资源列表已变化，无法确认更新结果")?;
+        let reason = if new.updating {
+            "Surge 仍在更新，请稍后查看".into()
+        } else if let Some(error) = new.error.as_ref().filter(|s| !s.trim().is_empty()) {
+            check.failed += 1;
+            format!("更新失败：{}", error.replace(&new.path, "该资源"))
+        } else if !new.ready {
+            check.failed += 1;
+            "更新失败：资源未就绪".into()
+        } else if !new.local
+            && new.updated_at.unwrap_or_default() <= old.updated_at.unwrap_or_default()
+        {
+            // A usable cached copy can stay ready after a failed download.
+            "更新时间未变化，无法确认本次更新".into()
+        } else {
+            continue;
+        };
+        check.issues.insert(old.key.clone(), reason);
     }
-    let out = String::from_utf8_lossy(stdout).trim().to_string();
-    if !out.is_empty() {
-        return out;
+    Ok(check)
+}
+
+pub fn update_external_resources(
+    resource: Option<&ExternalResource>,
+    profile: &str,
+    groups: &[PolicyGroup],
+) -> Result<ResourceUpdate, String> {
+    if !has_surge_cli() {
+        return Err("未找到 surge-cli".into());
     }
-    fallback.to_string()
+    if let Some(r) = resource.filter(|r| r.cli_key.is_none()) {
+        let output = Command::new(SURGE_CLI_PATH)
+            .arg("reload")
+            .output()
+            .map_err(|e| e.to_string())?;
+        check_update_output(&output, &[r.raw_source.as_str()])?;
+        let list = fetch_external_resources_with_groups(profile, groups);
+        let current = list
+            .iter()
+            .find(|item| item.id == r.id)
+            .ok_or("重新加载后未找到该资源")?;
+        if !r.is_local && current.updated_at_ts <= r.updated_at_ts {
+            return Err("配置已重新加载，无法确认订阅已更新".into());
+        }
+        return Ok(ResourceUpdate {
+            list,
+            issues: HashMap::new(),
+            message: format!("已重新加载 {}", r.title),
+        });
+    }
+
+    let key = resource.and_then(|r| r.cli_key.as_deref());
+    let read = || {
+        let json = read_external_list().ok_or("无法读取 Surge 资源状态")?;
+        let parsed = serde_json::from_str::<RawExternalList>(&json)
+            .map_err(|_| "无法解析 Surge 资源状态")?;
+        Ok::<_, String>((json, parsed.defines))
+    };
+    let (_, mut targets) = read()?;
+    targets.retain(|d| key.map_or(!d.local, |k| d.key == k));
+    if targets.is_empty() {
+        return Err("未找到可更新的资源".into());
+    }
+    let output = Command::new(SURGE_CLI_PATH)
+        .args(["external-resource", "update", key.unwrap_or("all")])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let sources = targets.iter().map(|d| d.path.as_str()).collect::<Vec<_>>();
+    check_update_output(&output, &sources)?;
+
+    // Poll only the CLI metadata. Parse caches and rule hits once at the end.
+    let mut attempts = 0;
+    let (json, check) = loop {
+        let (json, latest) = read()?;
+        let check = check_updates(&targets, &latest)?;
+        if check.pending() == 0 || attempts >= 8 {
+            break (json, check);
+        }
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let message = if let Some(r) = resource {
+        if let Some(reason) = check.issues.get(&r.id) {
+            return Err(reason.clone());
+        }
+        format!("已更新 {}", r.title)
+    } else {
+        check.summary(targets.len())
+    };
+    let list = build_external_resources(
+        profile,
+        groups,
+        &surge_profiles_dir(),
+        &surge_external_cache_dir(),
+        Some(&json),
+        &fetch_ruleset_hit_counts(),
+        now_unix_secs(),
+    );
+    Ok(ResourceUpdate {
+        list,
+        issues: check.issues,
+        message,
+    })
+}
+
+fn check_update_output(output: &std::process::Output, sources: &[&str]) -> Result<(), String> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail = if output.status.success() {
+        let Some(line) = lines.find(|line| {
+            let lower = line.to_ascii_lowercase();
+            ["error:", "failed:", "update failed:", "更新失败", "错误："]
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+                || lower == "failed"
+                || lower == "update failed"
+        }) else {
+            return Ok(());
+        };
+        line
+    } else {
+        lines.next().unwrap_or("Surge 未返回错误详情")
+    };
+    let mut message = detail.to_owned();
+    for source in sources.iter().filter(|s| !s.is_empty()) {
+        message = message.replace(*source, "该资源");
+    }
+    Err(format!("更新失败：{message}"))
 }
 
 pub fn load_resource_preview(
@@ -1328,6 +1435,64 @@ pub fn open_in_editor(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_exit_does_not_hide_an_explicit_cli_error() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"Update failed: https://example.com/secret timeout".to_vec(),
+            stderr: Vec::new(),
+        };
+        let message = check_update_output(&output, &["https://example.com/secret"]).unwrap_err();
+        assert!(message.contains("timeout"));
+        assert!(!message.contains("secret"));
+        output.stdout = b"2 updated, 0 failed".to_vec();
+        assert!(check_update_output(&output, &[]).is_ok());
+        output.status = std::process::ExitStatus::from_raw(256);
+        output.stderr = b"offline".to_vec();
+        assert!(
+            check_update_output(&output, &[])
+                .unwrap_err()
+                .contains("offline")
+        );
+    }
+
+    #[test]
+    fn update_checks_cached_failures_pending_and_retry_by_key() {
+        let mut latest: Vec<RawExternalDefine> = serde_json::from_str(
+            r#"[
+            {"key":"a","path":"https://example.com/secret","ready":true,"updatedAt":10.1},
+            {"key":"b","path":"b","ready":true,"updatedAt":10.1},
+            {"key":"c","path":"c","ready":true,"updatedAt":10.1}
+        ]"#,
+        )
+        .unwrap();
+        let before = latest.clone();
+        latest[0].error = Some("timeout https://example.com/secret".into());
+        latest[1].updated_at = Some(10.2);
+        latest.reverse();
+        let check = check_updates(&before, &latest).unwrap();
+        assert_eq!(check.summary(3), "1 项更新失败，1 项未确认");
+        assert_eq!(check.issues["a"], "更新失败：timeout 该资源");
+        assert!(!check.issues.contains_key("b"));
+        assert!(check.issues["c"].contains("未变化"));
+        latest[2].updating = true;
+        latest[0].ready = false;
+        let check = check_updates(&before, &latest).unwrap();
+        assert!(check.issues["a"].contains("仍在更新"));
+        assert!(check.issues["c"].contains("未就绪"));
+        for item in &mut latest {
+            item.ready = true;
+            item.updating = false;
+            item.error = None;
+            item.updated_at = Some(11.);
+        }
+        let check = check_updates(&before, &latest).unwrap();
+        assert!(check.issues.is_empty());
+        assert_eq!(check.summary(3), "已更新 3 项外部资源");
+        assert!(check_updates(&before, &latest[..2]).is_err());
+    }
 
     #[test]
     fn md5_matches_rfc1321_vectors() {

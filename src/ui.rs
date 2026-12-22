@@ -15,7 +15,7 @@ use crate::surge::{
     fetch_hourly_traffic, fetch_live_traffic_snapshot, fetch_process_host_breakdown,
     fetch_rule_usage, fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
     has_surge_cli, list_backups, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
-    test_policy_group_latency, update_all_external_resources,
+    test_policy_group_latency, update_external_resources,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
@@ -696,6 +696,7 @@ impl SurgePilotApp {
 
     pub(super) fn switch_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
         if self.active_view != view {
+            self.subs.replacement = None;
             self.active_view = view;
             self.view_transition_seq = self.view_transition_seq.wrapping_add(1);
             // Stop any prior LiveTraffic polling loop immediately on view change
@@ -1336,39 +1337,7 @@ impl SurgePilotApp {
     }
 
     pub(super) fn refresh_external_resources(&mut self, cx: &mut Context<Self>) {
-        if self.ext_loading {
-            return;
-        }
-        self.ext_loading = true;
-        let profile = self.workspace.active_profile_name.clone();
-        let groups = self.workspace.groups.clone();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            let res = update_all_external_resources();
-            let list = fetch_external_resources_with_groups(&profile, &groups);
-            (res, list)
-        });
-        cx.spawn(async move |this, cx| {
-            let (res, list) = task.await;
-            let _ = this.update(cx, |app, cx| {
-                app.ext_loading = false;
-                match res {
-                    Ok(msg) => {
-                        app.external_resources = list;
-                        app.subs.item_errors.clear();
-                        app.subs.invalidate_preview();
-                        if let Some(sel) = app.current_selected_resource().cloned() {
-                            app.subs.ensure_preview_loaded(&sel);
-                        }
-                        app.set_status(msg, false, cx);
-                    }
-                    Err(e) => {
-                        app.set_status(format!("更新订阅/规则集失败: {e}"), true, cx);
-                    }
-                }
-            });
-        })
-        .detach();
+        self.start_resource_update(None, cx);
     }
 
     pub(super) fn run_group_latency_test(&mut self, group_id: String, cx: &mut Context<Self>) {
@@ -3628,6 +3597,7 @@ impl Render for SurgePilotApp {
                 } else if this.active_view == ActiveView::Dns {
                     this.toggle_dns_drawer(cx);
                 } else if this.active_view == ActiveView::Subscriptions {
+                    this.subs.replacement = None;
                     this.subs.inspector_open = !this.subs.inspector_open;
                     if this.subs.inspector_open {
                         if let Some(sel) = this.current_selected_resource().cloned() {
@@ -3659,7 +3629,9 @@ impl Render for SurgePilotApp {
                     this.set_dns_drawer_open(false, cx);
                 } else if this.active_view == ActiveView::Subscriptions && this.subs.inspector_open
                 {
-                    this.subs.inspector_open = false;
+                    if this.subs.replacement.take().is_none() {
+                        this.subs.inspector_open = false;
+                    }
                 } else if this.active_view == ActiveView::ChangesAndBackups {
                     if this.backups_panel.note_composer_open {
                         this.backups_panel.note_composer_open = false;
