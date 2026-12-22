@@ -35,6 +35,24 @@ scripts/screenshot.sh target/board/shot.png         # 后台离屏截图
 - 也可以使用 `#[gpui_kit::test]` 在 `cargo test` 中做 headless UI 测试。
 - 更多限制与示例见 `docs/development.md`。
 
+## 发布流程
+
+发布走 GitHub Releases + Homebrew tap（`B1anker/homebrew-tap`），仅 Apple Silicon。应用显示的版本取自 `CARGO_PKG_VERSION`，`Cargo.toml` 与 `Cargo.lock` 中 `surge-pilot` 的 `version` 必须同步。
+
+1. 改版本号：在 `main` 上同步更新 `Cargo.toml` 与 `Cargo.lock`，提交并推送（如 `Bump version to v0.2.0`）。
+2. 跑回归测试：`cargo test --locked`。
+3. 构建 DMG：`scripts/build-dmg.sh`，产物为 `target/dmg/Surge-Pilot-<version>-macos-$(uname -m).dmg`，使用 ad-hoc 签名（`codesign --force --sign -`）。
+4. 打标签并推送：`git tag v<version> && git push origin v<version>`。
+5. 创建 GitHub Release，标题格式 `Surge Pilot v<version>`，附上 DMG 和英文发布说明：
+
+   ```bash
+   gh release create v<version> target/dmg/Surge-Pilot-<version>-macos-arm64.dmg \
+     --title "Surge Pilot v<version>" --notes-file <notes.md>
+   ```
+
+6. 更新 tap：在 `B1anker/homebrew-tap` 的 `Casks/surge-pilot.rb` 中把 `version` 改为新版本，`sha256` 改为 `shasum -a 256` 算出的 DMG 摘要（URL 用 `v#{version}` 自动拼接，无需修改），提交并推送。
+7. 本机升级并核对：`brew update && brew upgrade --cask b1anker/tap/surge-pilot`，确认 `/Applications/Surge Pilot.app/Contents/Info.plist` 的 `CFBundleShortVersionString` 与新版本一致。应用未签名，首次打开被 Gatekeeper 拦截时到「系统设置 → 隐私与安全性」点「仍要打开」。
+
 ## 提交约定
 
 - 保持提交干净，尽量 rebase 压缩提交。
