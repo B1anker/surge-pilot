@@ -77,6 +77,7 @@ pub fn bind_keys(cx: &mut App) {
         }
     })
     .detach();
+    #[cfg(target_os = "macos")]
     cx.set_menus(vec![
         Menu::new("Surge Pilot").items([
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -85,6 +86,13 @@ pub fn bind_keys(cx: &mut App) {
         ]),
         Menu::new("窗口").items([MenuItem::action("关闭窗口", CloseWindow)]),
     ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.set_menus(vec![
+        Menu::new("Surge Pilot").items([MenuItem::action("退出 Surge Pilot", Quit)]),
+        Menu::new("窗口").items([MenuItem::action("关闭窗口", CloseWindow)]),
+    ]);
+
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -104,6 +112,28 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-6", SwitchView6, Some("SurgePilot")),
         KeyBinding::new("cmd-7", SwitchView7, Some("SurgePilot")),
         KeyBinding::new("cmd-8", SwitchView8, Some("SurgePilot")),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("alt-f4", Quit, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-k", FocusSearch, Some("SurgePilot")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("SurgePilot")),
+        KeyBinding::new("ctrl-n", NewRule, Some("SurgePilot")),
+        KeyBinding::new("ctrl-s", PublishChanges, Some("SurgePilot")),
+        KeyBinding::new("ctrl-z", UndoAction, Some("SurgePilot")),
+        KeyBinding::new("ctrl-i", ToggleInspector, Some("SurgePilot")),
+        KeyBinding::new("ctrl-shift-l", ToggleTheme, Some("SurgePilot")),
+        KeyBinding::new("escape", DismissOverlay, Some("SurgePilot")),
+        KeyBinding::new("ctrl-1", SwitchView1, Some("SurgePilot")),
+        KeyBinding::new("ctrl-2", SwitchView2, Some("SurgePilot")),
+        KeyBinding::new("ctrl-3", SwitchView3, Some("SurgePilot")),
+        KeyBinding::new("ctrl-4", SwitchView4, Some("SurgePilot")),
+        KeyBinding::new("ctrl-5", SwitchView5, Some("SurgePilot")),
+        KeyBinding::new("ctrl-6", SwitchView6, Some("SurgePilot")),
+        KeyBinding::new("ctrl-7", SwitchView7, Some("SurgePilot")),
+        KeyBinding::new("ctrl-8", SwitchView8, Some("SurgePilot")),
     ]);
 }
 
@@ -354,7 +384,10 @@ impl SurgePilotApp {
                 let text = this.search_input.read(cx).value();
                 let t = text.trim();
                 if !t.is_empty() {
-                    let looks_like_path = t.starts_with('/') || t.ends_with(".app/");
+                    let looks_like_path = t.starts_with('/')
+                        || t.ends_with(".app/")
+                        || t.contains('\\')
+                        || t.to_ascii_lowercase().ends_with(".exe");
                     if looks_like_path
                         || (!t.contains('.') && t.chars().next().is_some_and(|c| c.is_uppercase()))
                     {
@@ -410,7 +443,11 @@ impl SurgePilotApp {
                     this.composer_error = None;
                     let text = this.composer_value_input.read(cx).value();
                     let t = text.trim();
-                    if t.starts_with('/') || t.ends_with(".app/") {
+                    if t.starts_with('/')
+                        || t.ends_with(".app/")
+                        || t.contains('\\')
+                        || t.to_ascii_lowercase().ends_with(".exe")
+                    {
                         this.set_composer_type(RuleType::ProcessName, cx);
                     }
                     cx.notify();
@@ -3164,7 +3201,11 @@ impl SurgePilotApp {
                                                     div()
                                                         .text_size(px(11.))
                                                         .text_color(p.fg_muted)
-                                                        .child("将自动备份原配置并通过 surge-cli 校验重载"),
+                                                        .child(if crate::surge::is_mihomo_backend() {
+                                                            "将自动备份原配置并通过 mihomo API 校验重载"
+                                                        } else {
+                                                            "将自动备份原配置并通过 surge-cli 校验重载"
+                                                        }),
                                                 )
                                             }),
                                     ),

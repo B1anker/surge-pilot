@@ -255,7 +255,15 @@ impl SurgePilotApp {
             return;
         };
         match reveal_in_finder(&b.path) {
-            Ok(()) => self.set_status(format!("已在 Finder 中打开 {}", b.display_title), false, cx),
+            Ok(()) => self.set_status(
+                format!(
+                    "已在 {} 中打开 {}",
+                    crate::platform::file_manager_name(),
+                    b.display_title
+                ),
+                false,
+                cx,
+            ),
             Err(e) => self.set_status(e, true, cx),
         }
     }
@@ -1709,7 +1717,11 @@ impl SurgePilotApp {
                                                         .text_xs()
                                                         .text_color(p.warning)
                                                         .whitespace_normal()
-                                                        .child("还原前会自动备份当前配置到 PreRestore 快照，并经 surge-cli 校验重载；校验失败会自动回滚。"),
+                                                        .child(if crate::surge::is_mihomo_backend() {
+                                                            "还原前会自动备份当前配置到 PreRestore 快照，并经 mihomo API 校验重载；重载失败会自动回滚。"
+                                                        } else {
+                                                            "还原前会自动备份当前配置到 PreRestore 快照，并经 surge-cli 校验重载；校验失败会自动回滚。"
+                                                        }),
                                                 )
                                                 .child(
                                                     h_flex()
@@ -1794,7 +1806,7 @@ impl SurgePilotApp {
                                                             .size(px(12.))
                                                             .text_color(p.fg_muted),
                                                     )
-                                                    .child("Finder"),
+                                                    .child(crate::platform::file_manager_name()),
                                             )
                                             .child(
                                                 h_flex()

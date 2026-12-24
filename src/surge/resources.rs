@@ -7,7 +7,6 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STALE_THRESHOLD_SECS: u64 = 3 * 86_400;
@@ -195,21 +194,7 @@ pub fn format_compact_count(count: usize) -> String {
 }
 
 fn local_tz_offset_secs() -> i64 {
-    static OFFSET: OnceLock<i64> = OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        let Ok(out) = Command::new("date").arg("+%z").output() else {
-            return 8 * 3600;
-        };
-        let s = String::from_utf8_lossy(&out.stdout);
-        let t = s.trim();
-        if t.len() == 5 {
-            let sign = if t.starts_with('-') { -1 } else { 1 };
-            if let (Ok(h), Ok(m)) = (t[1..3].parse::<i64>(), t[3..5].parse::<i64>()) {
-                return sign * (h * 3600 + m * 60);
-            }
-        }
-        8 * 3600
-    })
+    crate::platform::local_tz_offset_secs()
 }
 
 /// Formats a Unix epoch timestamp into `YYYY-MM-DD HH:MM:SS` in local timezone without external crates.
@@ -341,13 +326,15 @@ pub fn md5_hex(input: &[u8]) -> String {
 }
 
 fn surge_profiles_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join("Library/Application Support/Surge/Profiles")
+    crate::platform::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Application Support/Surge/Profiles")
 }
 
 fn surge_external_cache_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join("Library/Caches/com.nssurge.surge-mac/External Resource")
+    crate::platform::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Caches/com.nssurge.surge-mac/External Resource")
 }
 
 fn parse_profile_bindings(active_profile_name: &str, profiles_dir: &Path) -> ProfileBindings {
@@ -703,6 +690,9 @@ pub fn fetch_external_resources_with_groups(
     active_profile_name: &str,
     groups: &[PolicyGroup],
 ) -> Vec<ExternalResource> {
+    if super::mihomo::is_mihomo_backend() {
+        return super::mihomo::fetch_external_resources_with_groups(active_profile_name, groups);
+    }
     let profiles_dir = surge_profiles_dir();
     let cache_dir = surge_external_cache_dir();
     let now_ts = now_unix_secs();
@@ -1156,6 +1146,9 @@ pub fn update_external_resources(
     profile: &str,
     groups: &[PolicyGroup],
 ) -> Result<ResourceUpdate, String> {
+    if super::mihomo::is_mihomo_backend() {
+        return super::mihomo::update_external_resources(resource, profile, groups);
+    }
     if !has_surge_cli() {
         return Err("未找到 surge-cli".into());
     }
@@ -1401,35 +1394,11 @@ fn redact_preview_line(line: &str) -> String {
 }
 
 pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Err("文件不存在，无法在 Finder 中打开".to_string());
-    }
-    let status = Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .status()
-        .map_err(|e| format!("无法调用 Finder: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Finder 打开失败".to_string())
-    }
+    crate::platform::reveal_in_file_manager(path)
 }
 
 pub fn open_in_editor(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Err("文件不存在，无法打开".to_string());
-    }
-    let status = Command::new("open")
-        .arg("-t")
-        .arg(path)
-        .status()
-        .map_err(|e| format!("无法调用编辑器: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("编辑器打开失败".to_string())
-    }
+    crate::platform::open_in_editor(path)
 }
 
 #[cfg(test)]
@@ -1438,9 +1407,23 @@ mod tests {
 
     #[test]
     fn successful_exit_does_not_hide_an_explicit_cli_error() {
+        #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        #[cfg(unix)]
+        let ok_status = std::process::ExitStatus::from_raw(0);
+        #[cfg(windows)]
+        let ok_status = std::process::ExitStatus::from_raw(0);
+
+        #[cfg(unix)]
+        let err_status = std::process::ExitStatus::from_raw(256);
+        #[cfg(windows)]
+        let err_status = std::process::ExitStatus::from_raw(1);
+
         let mut output = std::process::Output {
-            status: std::process::ExitStatus::from_raw(0),
+            status: ok_status,
             stdout: b"Update failed: https://example.com/secret timeout".to_vec(),
             stderr: Vec::new(),
         };
@@ -1449,7 +1432,7 @@ mod tests {
         assert!(!message.contains("secret"));
         output.stdout = b"2 updated, 0 failed".to_vec();
         assert!(check_update_output(&output, &[]).is_ok());
-        output.status = std::process::ExitStatus::from_raw(256);
+        output.status = err_status;
         output.stderr = b"offline".to_vec();
         assert!(
             check_update_output(&output, &[])

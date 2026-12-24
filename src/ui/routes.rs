@@ -30,7 +30,13 @@ fn format_rule_preview(rt: RuleType, raw_value: &str, group: &str, extra_flags: 
             RuleType::DomainSuffix => "example.com".to_string(),
             RuleType::Domain => "api.example.com".to_string(),
             RuleType::DomainKeyword => "keyword".to_string(),
-            RuleType::ProcessName => "/Applications/App.app/".to_string(),
+            RuleType::ProcessName => {
+                if crate::surge::is_mihomo_backend() || cfg!(target_os = "windows") {
+                    "Cursor.exe".to_string()
+                } else {
+                    "/Applications/App.app/".to_string()
+                }
+            }
         }
     } else if rt.is_app() && clean.contains(' ') {
         format!("\"{clean}\"")
@@ -2750,7 +2756,11 @@ impl SurgePilotApp {
             .when(rows.is_empty(), |el| {
                 el.child(div().p_3().text_size(px(11.)).text_color(p.fg_muted).child(
                     if self.apps_scanning {
-                        "正在读取 /Applications…"
+                        if cfg!(target_os = "macos") {
+                            "正在读取 /Applications…"
+                        } else {
+                            "正在扫描已安装应用与运行进程…"
+                        }
                     } else {
                         "没有匹配的本机 App"
                     },

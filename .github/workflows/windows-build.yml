@@ -1,0 +1,51 @@
+name: Windows Build & Test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Windows x86_64 (MSVC)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run regression tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          $pkg = "target/windows-pkg"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/surge-pilot.exe" "$pkg/surge-pilot.exe"
+          Copy-Item "docs/windows-mihomo.md" "$pkg/README-Windows.md"
+          Compress-Archive -Path "$pkg/*" -DestinationPath "target/Surge-Pilot-windows-x86_64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Surge-Pilot-windows-x86_64
+          path: target/Surge-Pilot-windows-x86_64.zip
+          if-no-files-found: error

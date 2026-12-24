@@ -494,7 +494,15 @@ impl SurgePilotApp {
             return;
         };
         match reveal_in_finder(path) {
-            Ok(()) => self.set_status(format!("已在 Finder 中显示 {}", res.title), false, cx),
+            Ok(()) => self.set_status(
+                format!(
+                    "已在 {} 中显示 {}",
+                    crate::platform::file_manager_name(),
+                    res.title
+                ),
+                false,
+                cx,
+            ),
             Err(e) => self.set_status(e, true, cx),
         }
     }
@@ -2382,7 +2390,10 @@ impl SurgePilotApp {
                                                                         .size(px(12.))
                                                                         .text_color(p.fg_muted),
                                                                 )
-                                                                .child("Finder 显示"),
+                                                                .child(format!(
+                                                                    "{}显示",
+                                                                    crate::platform::file_manager_name()
+                                                                )),
                                                         )
                                                         .child(
                                                             h_flex()
