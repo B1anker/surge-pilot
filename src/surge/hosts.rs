@@ -3,8 +3,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     io::Write,
     net::IpAddr,
-    os::unix::fs::DirBuilderExt,
-    time::Instant,
+    time::{Duration, Instant},
 };
 type Res<T> = Result<T, String>;
 const FILE: &str = "SurgePilot-Host.dconf";
@@ -30,6 +29,7 @@ pub struct Hosts {
     pub entries: Vec<Entry>,
     pub text: String,
     parent: Vec<u8>,
+    mihomo_path: Option<PathBuf>,
 }
 
 fn clean_section_header(line: &str) -> Option<String> {
@@ -133,6 +133,7 @@ fn parse(text: String, parent: Vec<u8>, effective: &str) -> Res<Hosts> {
         entries,
         text,
         parent,
+        mihomo_path: None,
     })
 }
 fn cli(args: &[&str]) -> Res<String> {
@@ -176,10 +177,35 @@ fn source() -> Res<(String, Vec<u8>)> {
 }
 impl Hosts {
     pub fn load() -> Res<Self> {
+        if super::mihomo::is_mihomo_backend() {
+            return Self::load_mihomo();
+        }
         let (text, parent) = source()?;
         parse(text, parent, &cli(&["profile", "section", "get", "Host"])?)
     }
+
+    pub fn load_mihomo() -> Res<Self> {
+        let path = super::mihomo::config_file_path();
+        if !path.is_file() {
+            return Err(format!(
+                "未找到 mihomo 配置文件（{}），请将 config.yaml 放到该目录或设置 MIHOMO_CONFIG_DIR",
+                path.display()
+            ));
+        }
+        let text = fs::read_to_string(&path).map_err(io)?;
+        let entries = super::mihomo::yaml::parse_mihomo_hosts(&text);
+        Ok(Hosts {
+            entries,
+            text,
+            parent: Vec::new(),
+            mihomo_path: Some(path),
+        })
+    }
+
     pub fn edit(&self, ids: &BTreeSet<usize>, edit: Edit) -> Res<String> {
+        if self.mihomo_path.is_some() {
+            return super::mihomo::yaml::edit_mihomo_hosts(&self.text, &self.entries, ids, edit);
+        }
         let mut lines = self.text.lines().map(String::from).collect::<Vec<_>>();
         let target = if let Edit::Set(_, raw) = &edit {
             let ip = raw
@@ -261,6 +287,15 @@ impl Hosts {
         Ok(lines.join("\n") + "\n")
     }
     pub fn preview_with_text(&self, next_text: String) -> Res<Self> {
+        if self.mihomo_path.is_some() {
+            let entries = super::mihomo::yaml::parse_mihomo_hosts(&next_text);
+            return Ok(Self {
+                entries,
+                text: next_text,
+                parent: Vec::new(),
+                mihomo_path: self.mihomo_path.clone(),
+            });
+        }
         if !next_text.starts_with("[Host]\n")
             || next_text.contains("#!include")
             || next_text.contains("\n[")
@@ -273,6 +308,7 @@ impl Hosts {
             entries,
             text: next_text,
             parent: self.parent.clone(),
+            mihomo_path: None,
         })
     }
 
@@ -297,6 +333,9 @@ impl Hosts {
     }
 
     pub fn apply(&self, next: String) -> Res<Self> {
+        if let Some(ref mihomo_path) = self.mihomo_path {
+            return self.apply_mihomo(mihomo_path, next);
+        }
         let dir = support();
         let lock = fs::File::options()
             .create(true)
@@ -323,11 +362,7 @@ impl Hosts {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&snap)
-            .map_err(io)?;
+        crate::platform::create_private_dir(&snap, true).map_err(io)?;
         atomic(&snap.join(FILE), &self.text)?;
         let path = profiles().join(FILE);
         let main = main_file();
@@ -368,12 +403,67 @@ impl Hosts {
             }
         }
     }
+
+    fn apply_mihomo(&self, path: &Path, next: String) -> Res<Self> {
+        let dir = support();
+        crate::platform::create_private_dir(&dir, true).map_err(io)?;
+        let lock = fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(".lock"))
+            .map_err(io)?;
+        lock.try_lock().map_err(|_| "有其他配置正在写入")?;
+        let current_disk = fs::read_to_string(path).map_err(io)?;
+        if current_disk != self.text {
+            return Err("YAML 配置已被外部修改，请重新读取".into());
+        }
+        if next == self.text {
+            return Err("没有变更".into());
+        }
+        let snap = dir.join("backups").join(format!(
+            "Host_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        crate::platform::create_private_dir(&snap, true).map_err(io)?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.yaml");
+        atomic(&snap.join(fname), &self.text)?;
+        atomic(path, &next)?;
+
+        if super::mihomo::is_api_reachable() {
+            if let Err(err) = super::mihomo::reload_config(path) {
+                let _ = atomic(path, &self.text);
+                let _ = super::mihomo::reload_config(path);
+                return Err(format!("mihomo 重载失败，已自动恢复原配置：{err}"));
+            }
+        }
+        let entries = super::mihomo::yaml::parse_mihomo_hosts(&next);
+        Ok(Self {
+            entries,
+            text: next,
+            parent: Vec::new(),
+            mihomo_path: Some(path.to_path_buf()),
+        })
+    }
 }
 #[allow(dead_code)]
 pub fn lookup(raw: &str) -> Res<String> {
     let q = domain(raw)?;
     if q.starts_with("*.") {
         return Err("请输入具体主机名，如 www.taobao.com".into());
+    }
+    if super::mihomo::is_mihomo_backend() {
+        let (ips, ms) = super::mihomo::query_dns_ips(&q)?;
+        if ips.is_empty() {
+            return Err("mihomo 没有返回解析结果".into());
+        }
+        return Ok(format!("{q}　A: {}　Duration: {ms}ms", ips.join(", ")));
     }
     let info = cli(&["dns", "lookup", &q])?;
     let show = info
@@ -727,6 +817,7 @@ fn parse_surge_dns_lookup(stdout: &str) -> ParsedSurgeLookup {
     out
 }
 
+#[cfg(test)]
 fn parse_dig_output(stdout: &str) -> (Vec<String>, Option<u32>, Option<u32>) {
     let mut ips = Vec::new();
     let mut ttl_secs: Option<u32> = None;
@@ -764,43 +855,24 @@ fn parse_dig_output(stdout: &str) -> (Vec<String>, Option<u32>, Option<u32>) {
 }
 
 fn probe_udp_dns(server_ip: &str, label: &str, query: &str) -> UpstreamProbe {
-    let started = Instant::now();
-    let server_arg = format!("@{server_ip}");
-    let out = Command::new("/usr/bin/dig")
-        .args([
-            "+noall",
-            "+answer",
-            "+stats",
-            "+time=2",
-            "+tries=1",
-            &server_arg,
-            query,
-            "A",
-        ])
-        .output();
-    let elapsed_ms = started.elapsed().as_millis().max(1) as u32;
-    match out {
-        Ok(o) if o.status.success() => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let (ips, ttl_secs, dig_ms) = parse_dig_output(&stdout);
-            UpstreamProbe {
-                id: server_ip.to_string(),
-                label: label.to_string(),
-                server_ip: Some(server_ip.to_string()),
-                latency_ms: dig_ms.or(Some(elapsed_ms)),
-                ips,
-                ttl_secs,
-                error: None,
-            }
-        }
-        _ => UpstreamProbe {
+    match crate::platform::query_udp_dns_a(server_ip, query, Duration::from_secs(2)) {
+        Ok((ips, ttl_secs, latency_ms)) => UpstreamProbe {
+            id: server_ip.to_string(),
+            label: label.to_string(),
+            server_ip: Some(server_ip.to_string()),
+            latency_ms: Some(latency_ms),
+            ips,
+            ttl_secs,
+            error: None,
+        },
+        Err(err) => UpstreamProbe {
             id: server_ip.to_string(),
             label: label.to_string(),
             server_ip: Some(server_ip.to_string()),
             latency_ms: None,
             ips: Vec::new(),
             ttl_secs: None,
-            error: Some("超时".to_string()),
+            error: Some(err),
         },
     }
 }
@@ -846,7 +918,7 @@ fn probe_doh(query: &str) -> UpstreamProbe {
     ];
     for (label, url) in endpoints {
         let started = Instant::now();
-        let out = Command::new("/usr/bin/curl")
+        let out = Command::new(crate::platform::curl_bin())
             .args([
                 "-sS",
                 "--max-time",
@@ -976,7 +1048,7 @@ fn fetch_ip_geolocations(ips: &[String]) -> HashMap<String, String> {
     let Ok(payload) = serde_json::to_string(&public_ips) else {
         return HashMap::new();
     };
-    let Ok(out) = Command::new("/usr/bin/curl")
+    let Ok(out) = Command::new(crate::platform::curl_bin())
         .args([
             "-sS",
             "--max-time",
@@ -1010,6 +1082,21 @@ pub fn diagnose_domain(raw: &str, entries: &[Entry]) -> Res<DnsDiagnosis> {
     let (surge_lookup, surge_rule, ali_probe, dnspod_probe, doh_probe, custom_probe) =
         std::thread::scope(|s| {
             let t_surge = s.spawn(move || {
+                if super::mihomo::is_mihomo_backend() {
+                    if let Ok((ips, ms)) = super::mihomo::query_dns_ips(q_ref) {
+                        let (a_ips, aaaa_ips): (Vec<String>, Vec<String>) =
+                            ips.into_iter().partition(|ip| !ip.contains(':'));
+                        return ParsedSurgeLookup {
+                            a_ips,
+                            aaaa_ips,
+                            server: "mihomo DNS".to_string(),
+                            cname_chain: Vec::new(),
+                            duration_ms: Some(ms),
+                            ttl_secs: None,
+                        };
+                    }
+                    return ParsedSurgeLookup::default();
+                }
                 cli(&["dns", "lookup", q_ref])
                     .ok()
                     .map(|out| parse_surge_dns_lookup(&out))

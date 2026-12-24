@@ -3,7 +3,6 @@ use super::{SURGE_CLI_PATH, has_surge_cli, support};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,8 +129,12 @@ struct BackupMeta {
 }
 
 fn surge_profiles_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join("Library/Application Support/Surge/Profiles")
+    if super::mihomo::is_mihomo_backend() {
+        return super::mihomo::config_dir();
+    }
+    crate::platform::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Application Support/Surge/Profiles")
 }
 
 fn managed_backups_dir() -> PathBuf {
@@ -221,6 +224,8 @@ fn is_restorable_filename(name: &str) -> bool {
         || lower.ends_with(".sgmodule")
         || lower.ends_with(".conf")
         || lower.ends_with(".list")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -361,6 +366,7 @@ fn inspect_backup_dir(path: &Path, is_managed_dir: bool) -> BackupEntry {
             total_size_bytes = total_size_bytes.saturating_add(size_bytes);
 
             if !is_dir {
+                let lower = fname.to_ascii_lowercase();
                 if fname == "SurgePilot.dconf" || fname == "SurgePilot.sgmodule" {
                     if let Some(c) = count_rules_in_file(&fp) {
                         rule_sum += c;
@@ -368,6 +374,18 @@ fn inspect_backup_dir(path: &Path, is_managed_dir: bool) -> BackupEntry {
                     }
                 } else if fname == "SurgePilot-Host.dconf" {
                     host_count = count_hosts_in_file(&fp);
+                } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+                    if let Ok(text) = fs::read_to_string(&fp) {
+                        let tpl = super::mihomo::yaml::parse_mihomo_rules_template(&text);
+                        if tpl.has_rules_header {
+                            rule_sum += tpl.baseline.len();
+                            saw_rule_file = true;
+                        }
+                        let h = super::mihomo::yaml::parse_mihomo_hosts(&text).len();
+                        if h > 0 {
+                            host_count = Some(host_count.unwrap_or(0) + h);
+                        }
+                    }
                 }
             }
 
@@ -445,22 +463,12 @@ pub(crate) fn create_backup_from_dir(
         dst = backups_root.join(&name);
     }
 
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&dst)
+    crate::platform::create_private_dir(&dst, true)
         .map_err(|e| format!("创建快照目录失败: {e}"))?;
 
-    let status = Command::new("cp")
-        .arg("-R")
-        .arg(format!("{}/", src_profiles.display()))
-        .arg(&dst)
-        .status()
-        .map_err(|e| format!("复制备份失败: {e}"))?;
-
-    if !status.success() {
+    if let Err(e) = crate::platform::copy_dir_recursive(src_profiles, &dst) {
         let _ = fs::remove_dir_all(&dst);
-        return Err("cp 命令执行失败".to_string());
+        return Err(format!("复制备份失败: {e}"));
     }
 
     let trimmed_note = note.trim();
@@ -875,10 +883,7 @@ pub(crate) fn restore_backup_into_dir(
         .unwrap_or(0);
     let safety_name = format!("PreRestore_{nanos}");
     let safety_dir = backups_root.join(&safety_name);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&safety_dir)
+    crate::platform::create_private_dir(&safety_dir, true)
         .map_err(|e| format!("无法创建还原前保护快照: {e}"))?;
 
     let mut original_bytes: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
@@ -909,9 +914,21 @@ pub(crate) fn restore_backup_into_dir(
         return Err(err);
     }
 
-    // 3. Validate and reload via surge-cli when running against live Surge
+    // 3. Validate and reload via live backend (mihomo HTTP API or surge-cli)
     let mut reloaded_surge = false;
-    if run_cli_reload && has_surge_cli() {
+    if run_cli_reload && super::mihomo::is_mihomo_backend() {
+        let cfg_path = super::mihomo::config_file_path();
+        if super::mihomo::is_api_reachable() && cfg_path.is_file() {
+            match super::mihomo::reload_config(&cfg_path) {
+                Ok(()) => reloaded_surge = true,
+                Err(msg) => {
+                    rollback_files(&original_bytes);
+                    let _ = super::mihomo::reload_config(&cfg_path);
+                    return Err(format!("mihomo 重载失败，已自动回滚：{msg}"));
+                }
+            }
+        }
+    } else if run_cli_reload && has_surge_cli() {
         let conf_path = profiles_dir.join(&active_conf);
         if conf_path.is_file() {
             let check = Command::new(SURGE_CLI_PATH)

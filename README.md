@@ -1,10 +1,11 @@
 # Surge Pilot
 
-macOS、Rust 2024、GPUI Kit 与本机 Surge CLI。运行 `cargo run --locked`，只读检查 `cargo run --locked -- --check-live`，使用临时目录和模拟 CLI 运行回归测试 `cargo test --locked`。
+macOS（本机 Surge CLI）与 Windows（mihomo / FlClash External Controller API + 本地 YAML）双后端可视化分流管理器，基于 Rust 2024 与 GPUI Kit。运行 `cargo run --locked`，只读检查 `cargo run --locked -- --check-live`，把现有 Surge 配置一键转为 Windows mihomo 配置 `cargo run --locked -- --convert-surge surge.conf config.yaml`，运行回归测试 `cargo test --locked`。
 
 ## 安装
 
-Apple Silicon Mac，需已安装 Surge。`brew install --cask b1anker/tap/surge-pilot`（首次安装时 Homebrew 会询问是否信任该 cask，回答 y），或从 [Releases](https://github.com/B1anker/surge-pilot/releases) 下载 DMG。应用未签名，两种方式装好后首次打开都会被 Gatekeeper 拦截：先尝试打开一次，再到「系统设置 → 隐私与安全性」点「仍要打开」。
+- **macOS (Apple Silicon + Surge)**：`brew install --cask b1anker/tap/surge-pilot`（首次安装时 Homebrew 会询问是否信任该 cask，回答 y），或从 [Releases](https://github.com/B1anker/surge-pilot/releases) 下载 DMG。应用未签名，首次打开被 Gatekeeper 拦截时，先尝试打开一次，再到「系统设置 → 隐私与安全性」点「仍要打开」。
+- **Windows (x64 + FlClash / mihomo)**：从 GitHub Actions 的 `Windows Build & Test` 工作流或 Releases 下载 `Surge-Pilot-windows-x86_64.zip`，或本机执行 `cargo build --locked --release`。详细配置、FlClash 对接与 Surge 配置转换见 [docs/windows-mihomo.md](docs/windows-mihomo.md)。
 
 ## 正式模式
 

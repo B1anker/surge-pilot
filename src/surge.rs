@@ -1,11 +1,13 @@
 pub mod backups;
 pub mod hosts;
+pub mod mihomo;
 pub mod resources;
 pub use backups::{
     BackupEntry, BackupInspection, BackupKind, DiffFileStatus, DiffLineKind,
     create_surge_backup_with_note, delete_backup, diff_backup_against_live, list_backups,
     prune_old_auto_backups, read_backup_file_preview, restore_backup_to_live,
 };
+pub use mihomo::{backend_display_name, is_mihomo_backend};
 pub use resources::{
     ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
     fetch_external_resources_with_groups, format_compact_count, load_resource_preview,
@@ -19,8 +21,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const SURGE_CLI_PATH: &str = "/Applications/Surge.app/Contents/Applications/surge-cli";
 fn support() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").expect("HOME is required"))
-        .join("Library/Application Support/Surge Pilot")
+    crate::platform::support_dir()
 }
 mod draft;
 
@@ -29,6 +30,9 @@ pub fn has_surge_cli() -> bool {
 }
 
 pub fn get_live_active_profile_name() -> Option<String> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::active_profile_name();
+    }
     if !has_surge_cli() {
         return None;
     }
@@ -67,6 +71,9 @@ impl PolicyGroup {
 }
 
 pub fn get_live_policy_groups() -> Vec<PolicyGroup> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::get_live_policy_groups();
+    }
     if !has_surge_cli() {
         return Vec::new();
     }
@@ -159,6 +166,9 @@ pub fn get_live_policy_groups() -> Vec<PolicyGroup> {
 
 /// Runs `surge-cli test-group <group>` and returns a concise latency/result summary.
 pub fn test_policy_group_latency(group_name: &str) -> Result<String, String> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::test_policy_group_latency(group_name);
+    }
     if !has_surge_cli() {
         return Err("未找到 surge-cli".to_string());
     }
@@ -247,11 +257,14 @@ impl RouteExplain {
     }
 
     pub fn is_final_fallback(&self) -> bool {
-        self.matched_rule.starts_with("FINAL,")
+        self.matched_rule.starts_with("FINAL,") || self.matched_rule.starts_with("MATCH,")
     }
 }
 
 pub fn explain_domain_via_cli(domain: &str) -> Result<RouteExplain, String> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::explain_domain(domain);
+    }
     if !has_surge_cli() {
         return Err("未找到 surge-cli".to_string());
     }
@@ -725,6 +738,9 @@ pub fn fetch_live_traffic() -> Vec<AppTrafficGroup> {
 }
 
 pub fn fetch_live_traffic_snapshot() -> RecentTrafficSnapshot {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_live_traffic_snapshot();
+    }
     if !has_surge_cli() {
         return RecentTrafficSnapshot::default();
     }
@@ -742,6 +758,9 @@ pub fn fetch_live_traffic_snapshot() -> RecentTrafficSnapshot {
 }
 
 pub fn fetch_traffic_summary() -> Option<TrafficSummary> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_traffic_summary();
+    }
     if !has_surge_cli() {
         return None;
     }
@@ -978,6 +997,9 @@ pub fn parse_hourly_traffic(stdout: &str) -> HourlyTrafficReport {
 }
 
 pub fn fetch_hourly_traffic() -> Option<HourlyTrafficReport> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_hourly_traffic();
+    }
     if !has_surge_cli() {
         return None;
     }
@@ -1301,6 +1323,9 @@ pub fn parse_traffic_stat_db(stdout: &str) -> TrafficStatDb {
 }
 
 pub fn fetch_traffic_stat_db() -> TrafficStatDb {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_traffic_stat_db();
+    }
     if !has_surge_cli() {
         return TrafficStatDb::default();
     }
@@ -1397,6 +1422,9 @@ pub fn parse_global_traffic_periods(stdout: &str) -> Option<GlobalTrafficPeriods
 
 #[allow(dead_code)]
 pub fn fetch_global_traffic_periods() -> Option<GlobalTrafficPeriods> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_global_traffic_periods();
+    }
     if !has_surge_cli() {
         return None;
     }
@@ -1422,11 +1450,11 @@ pub struct ProcessTrafficBreakdown {
 }
 
 pub fn display_process_name(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return "未知进程".to_string();
     }
-    if let Some(pos) = trimmed.rfind('/') {
+    if let Some(pos) = trimmed.rfind(['/', '\\']) {
         let base = &trimmed[pos + 1..];
         let clean = base.strip_suffix(".app").unwrap_or(base);
         if clean.eq_ignore_ascii_case("node") && trimmed.to_lowercase().contains("raycast") {
@@ -1446,7 +1474,7 @@ pub fn rule_process_value(raw: &str) -> String {
         }
         return s;
     }
-    if let Some(pos) = trimmed.rfind('/') {
+    if let Some(pos) = trimmed.rfind(['/', '\\']) {
         return trimmed[pos + 1..].to_string();
     }
     trimmed.to_string()
@@ -1588,6 +1616,9 @@ pub fn parse_process_host_breakdown(stdout: &str) -> ProcessTrafficBreakdown {
 }
 
 pub fn fetch_process_host_breakdown() -> ProcessTrafficBreakdown {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_process_host_breakdown();
+    }
     if !has_surge_cli() {
         return ProcessTrafficBreakdown::default();
     }
@@ -1674,6 +1705,9 @@ pub fn parse_dns_latency(stdout: &str) -> Option<DnsLatencyReport> {
 }
 
 pub fn fetch_dns_latency() -> Option<DnsLatencyReport> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_dns_latency();
+    }
     if !has_surge_cli() {
         return None;
     }
@@ -1736,6 +1770,9 @@ pub fn parse_rule_usage(stdout: &str) -> Vec<RuleUsageStat> {
 }
 
 pub fn fetch_rule_usage() -> Vec<RuleUsageStat> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_rule_usage();
+    }
     if !has_surge_cli() {
         return Vec::new();
     }
@@ -2010,6 +2047,14 @@ pub struct SurgeWorkspace {
 
 impl SurgeWorkspace {
     pub fn load() -> Self {
+        if mihomo::is_mihomo_backend() {
+            let settings = mihomo::load_settings();
+            let api_live = mihomo::is_api_reachable_with(&settings);
+            let groups = mihomo::get_live_policy_groups_with(&settings);
+            let root = support();
+            return Self::from_mihomo_config(&settings, groups, &root, api_live);
+        }
+
         let active_profile_name = get_live_active_profile_name().unwrap_or_default();
         let groups = get_live_policy_groups();
 

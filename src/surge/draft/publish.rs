@@ -120,7 +120,135 @@ impl SurgeWorkspace {
         Ok(())
     }
     pub fn publish(&mut self, previous: &[OverrideRule]) -> Result<Vec<RouteExplain>> {
+        if self.draft.as_ref().is_some_and(Draft::is_mihomo) {
+            return self.publish_mihomo(previous);
+        }
         self.commit_with(previous, &Surge)
+    }
+
+    fn publish_mihomo(&mut self, previous: &[OverrideRule]) -> Result<Vec<RouteExplain>> {
+        if self.is_draft_mode || self.error.is_some() {
+            return Err("当前工作区为只读或草稿模式".into());
+        }
+        if previous == self.rules {
+            return Ok(vec![]);
+        }
+        for r in &self.rules {
+            if previous.contains(r) {
+                continue;
+            }
+            if r.value.contains(['\r', '\n', '#'])
+                || r.note.contains(['\r', '\n'])
+                || r.group.contains([',', '#', '\r', '\n'])
+                || r.extra_flags.contains(['\r', '\n'])
+                || r.value.is_empty()
+            {
+                return Err("规则格式无效".into());
+            }
+        }
+        let d = self.draft.as_ref().ok_or("缺少配置基线")?;
+        let Some(tpl) = d.mihomo_template.as_ref() else {
+            return Err("缺少 mihomo YAML 模板".into());
+        };
+        let Some((cfg_path, Some(raw_bytes))) = d.sources.first() else {
+            return Err("缺少 mihomo 配置文件".into());
+        };
+        let cfg_path = cfg_path.clone();
+        let raw_bytes = raw_bytes.clone();
+        let raw_text = std::str::from_utf8(&raw_bytes).map_err(|_| "配置编码异常")?;
+        let next_yaml = mihomo::yaml::splice_mihomo_rules(
+            raw_text,
+            tpl,
+            self.baseline_rules.len(),
+            &self.rules,
+            true,
+        );
+        if next_yaml.as_bytes() == raw_bytes.as_slice() {
+            return Ok(vec![]);
+        }
+
+        let dir = d.path.parent().ok_or("缺少应用数据目录")?.to_path_buf();
+        crate::platform::create_private_dir(&dir, true).map_err(io_err)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".lock"))
+            .map_err(io_err)?;
+        lock.try_lock().map_err(|_| "其他窗口正在应用配置")?;
+
+        if optional(&cfg_path).map_err(io_err)?.as_deref() != Some(raw_bytes.as_slice()) {
+            return Err("YAML 配置已被外部修改，请重新打开".into());
+        }
+        if optional(&d.path).map_err(io_err)? != d.previous {
+            return Err("草稿已变化，请重新打开".into());
+        }
+
+        // Backup current config.yaml before replacing
+        let backups = dir.join("backups");
+        crate::platform::create_private_dir(&backups, true).map_err(io_err)?;
+        let snap = backups.join(format!(
+            "Rules_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        crate::platform::create_private_dir(&snap, false).map_err(io_err)?;
+        let fname = cfg_path
+            .file_name()
+            .ok_or("配置文件名无效")?;
+        atomic(&snap.join(fname), &raw_bytes)?;
+
+        // Write updated YAML atomically and reload mihomo
+        atomic(&cfg_path, next_yaml.as_bytes())?;
+        if let Err(err) = mihomo::reload_config(&cfg_path) {
+            let restored = atomic(&cfg_path, &raw_bytes)
+                .and_then(|_| mihomo::reload_config(&cfg_path));
+            if restored.is_err() {
+                self.error = Some("恢复未确认，已锁定编辑，请检查备份和 config.yaml".into());
+                return Err(format!("mihomo 重载失败且回滚未确认：{err}"));
+            }
+            return Err(format!("mihomo 重载失败，已恢复原配置：{err}"));
+        }
+
+        // Verify newly added/edited domain rules via mihomo explain
+        let mut verified = Vec::new();
+        for r in &self.rules {
+            if previous.contains(r) {
+                continue;
+            }
+            if r.enabled
+                && matches!(r.rule_type, RuleType::Domain | RuleType::DomainSuffix)
+                && r.value.contains('.')
+            {
+                let mut q = r.value.clone();
+                if r.rule_type == RuleType::DomainSuffix
+                    && self
+                        .rules
+                        .iter()
+                        .any(|o| o.enabled && o.rule_type == RuleType::Domain && o.value == r.value)
+                {
+                    q = format!("surge-pilot-check.{}", r.value);
+                }
+                if let Ok(info) = mihomo::explain_domain(&q) {
+                    verified.push(info);
+                }
+            }
+        }
+
+        // Refresh in-memory baseline & template so subsequent edits stay lossless
+        let next_tpl = mihomo::yaml::parse_mihomo_rules_template(&next_yaml);
+        let next_baseline = next_tpl.baseline.clone();
+        let next_id = next_baseline.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        if let Some(d_mut) = self.draft.as_mut() {
+            d_mut.mihomo_template = Some(next_tpl);
+            d_mut.sources = vec![(cfg_path, Some(next_yaml.into_bytes()))];
+        }
+        self.baseline_rules = next_baseline.clone();
+        self.rules = next_baseline;
+        self.next_id = next_id;
+        Ok(verified)
     }
     fn commit_with(
         &mut self,
@@ -140,11 +268,7 @@ impl SurgeWorkspace {
             .ok_or("配置分段异常")?;
         let d = self.draft.as_ref().ok_or("缺少配置基线")?;
         let dir = d.path.parent().unwrap();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(io_err)?;
+        crate::platform::create_private_dir(dir, true).map_err(io_err)?;
         let lock = fs::File::options()
             .create(true)
             .truncate(false)
@@ -207,11 +331,7 @@ impl SurgeWorkspace {
         };
         check_sources()?;
         let backups = dir.join("backups");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&backups)
-            .map_err(io_err)?;
+        crate::platform::create_private_dir(&backups, true).map_err(io_err)?;
         let snap = backups.join(format!(
             "Rules_{}",
             SystemTime::now()
@@ -219,10 +339,7 @@ impl SurgeWorkspace {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&snap)
-            .map_err(io_err)?;
+        crate::platform::create_private_dir(&snap, false).map_err(io_err)?;
         if let Some((p, b)) = &d.parent_profile {
             atomic(&snap.join(p.file_name().unwrap()), b)?;
         }

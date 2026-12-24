@@ -60,7 +60,54 @@ impl SurgeWorkspace {
     }
 
     pub fn replace_subscription(&mut self, old: &str, new: &str) -> Result<()> {
+        if self.draft.as_ref().is_some_and(Draft::is_mihomo) {
+            return self.replace_subscription_mihomo(old, new);
+        }
         self.replace_with(old, new, &Surge)
+    }
+
+    fn replace_subscription_mihomo(&mut self, old: &str, new: &str) -> Result<()> {
+        if self.is_draft_mode || self.error.is_some() {
+            return Err("草稿或只读模式下不能替换订阅".into());
+        }
+        let d = self.draft.as_mut().ok_or("缺少主配置基线")?;
+        let (path, original) = d.main_profile().ok_or("缺少主配置")?;
+        let path = path.to_path_buf();
+        let original = original.to_vec();
+        let next = mihomo::yaml::replace_proxy_provider_url(
+            std::str::from_utf8(&original).map_err(|_| "配置编码异常")?,
+            old,
+            new,
+        )?;
+        let root = d.path.parent().ok_or("缺少备份目录")?.to_path_buf();
+        crate::platform::create_private_dir(&root, true).map_err(io_err)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(".lock"))
+            .map_err(io_err)?;
+        lock.try_lock().map_err(|_| "其他窗口正在应用配置")?;
+
+        if fs::read(&path).map_err(io_err)? != original {
+            return Err("当前 YAML 配置已被外部修改，请重新打开".into());
+        }
+        let backups = root.join("backups");
+        let _snap = create_backup_from_dir(path.parent().unwrap(), &backups, "替换订阅链接前")?;
+
+        atomic(&path, next.as_bytes())?;
+        if let Err(err) = mihomo::reload_config(&path) {
+            let restored = atomic(&path, &original)
+                .and_then(|_| mihomo::reload_config(&path));
+            if restored.is_err() {
+                self.error = Some("恢复未确认，已锁定编辑，请检查备份和当前配置".into());
+                return Err(format!("替换失败且无法确认恢复结果：{err}"));
+            }
+            return Err(format!("mihomo 重载失败，已恢复原配置：{err}"));
+        }
+        d.mihomo_template = Some(mihomo::yaml::parse_mihomo_rules_template(&next));
+        d.sources[0].1 = Some(next.into_bytes());
+        Ok(())
     }
 
     fn replace_with(&mut self, old: &str, new: &str, api: &impl Backend) -> Result<()> {
@@ -75,11 +122,7 @@ impl SurgeWorkspace {
             new,
         )?;
         let root = d.path.parent().ok_or("缺少备份目录")?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)
-            .map_err(io_err)?;
+        crate::platform::create_private_dir(root, true).map_err(io_err)?;
         let lock = fs::File::options()
             .create(true)
             .truncate(false)
