@@ -542,13 +542,16 @@ pub(crate) fn export_bundle_from_dir(
         let _ = fs::remove_file(&temp_zip);
     }
 
-    let status = Command::new("zip")
-        .current_dir(staging.path())
-        .arg("-rq")
+    let mut top_entries = vec!["RESTORE.md", "manifest.json", "profiles"];
+    top_entries.sort_unstable();
+    let status = Command::new("bsdtar")
+        .args(["--no-xattrs", "--format=zip", "--options=zip:hdrcharset=UTF-8", "-cf"])
         .arg(&temp_zip)
-        .arg(".")
+        .arg("-C")
+        .arg(staging.path())
+        .args(&top_entries)
         .status()
-        .map_err(|e| format!("调用 zip 命令失败: {e}"))?;
+        .map_err(|e| format!("调用 bsdtar 打包失败: {e}"))?;
 
     if !status.success() {
         let _ = fs::remove_file(&temp_zip);
@@ -634,11 +637,11 @@ fn list_zip_entries(zip_path: &Path) -> Result<Vec<String>, String> {
     if !zip_path.is_file() {
         return Err(format!("未找到导出包文件：{}", zip_path.display()));
     }
-    let out = Command::new("unzip")
-        .args(["-Z1"])
+    let out = Command::new("bsdtar")
+        .args(["--options=hdrcharset=UTF-8", "-tf"])
         .arg(zip_path)
         .output()
-        .map_err(|e| format!("调用 unzip 读取压缩包失败: {e}"))?;
+        .map_err(|e| format!("调用 bsdtar 读取压缩包失败: {e}"))?;
     if !out.status.success() {
         return Err("无法读取 .zip 文件，请确认是有效的 Surge Pilot 导出包".to_string());
     }
@@ -651,12 +654,12 @@ fn list_zip_entries(zip_path: &Path) -> Result<Vec<String>, String> {
 }
 
 fn read_zip_entry(zip_path: &Path, entry: &str) -> Result<Vec<u8>, String> {
-    let out = Command::new("unzip")
-        .args(["-p"])
+    let out = Command::new("bsdtar")
+        .args(["--options=hdrcharset=UTF-8", "-xOf"])
         .arg(zip_path)
         .arg(entry)
         .output()
-        .map_err(|e| format!("调用 unzip 读取 {entry} 失败: {e}"))?;
+        .map_err(|e| format!("调用 bsdtar 读取 {entry} 失败: {e}"))?;
     if !out.status.success() {
         return Err(format!("读取压缩包内 {entry} 失败"));
     }
@@ -793,10 +796,30 @@ pub(crate) fn import_bundle_into_dir(
     fs::create_dir_all(profiles_dir)
         .map_err(|e| format!("创建 Surge Profiles 目录失败: {e}"))?;
 
-    // Extract selected files into memory after verifying zip safety
+    // Extract archive into a temp dir after validating zip safety so UTF-8 and glob chars stay intact
+    let extract_dir = tempfile::tempdir().map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    let extract_out = Command::new("bsdtar")
+        .args(["--no-same-owner", "--options=hdrcharset=UTF-8", "-xf"])
+        .arg(zip_path)
+        .arg("-C")
+        .arg(extract_dir.path())
+        .output()
+        .map_err(|e| format!("调用 bsdtar 解压压缩包失败: {e}"))?;
+    if !extract_out.status.success() {
+        let msg = String::from_utf8_lossy(&extract_out.stderr);
+        return Err(format!("解压导出包失败：{}", msg.trim()));
+    }
+
     let mut payloads: Vec<(PathBuf, String, Vec<u8>)> = Vec::with_capacity(targets.len());
     for item in &targets {
-        let bytes = read_zip_entry(zip_path, &item.rel_path)?;
+        let extracted = extract_dir.path().join(&item.rel_path);
+        let meta = fs::symlink_metadata(&extracted)
+            .map_err(|_| format!("导出包中未找到文件：{}", item.file_name))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("导出包内条目类型不安全：{}", item.file_name));
+        }
+        let bytes =
+            fs::read(&extracted).map_err(|e| format!("读取解压文件 {} 失败: {e}", item.file_name))?;
         payloads.push((
             profiles_dir.join(&item.file_name),
             item.file_name.clone(),
@@ -1173,5 +1196,100 @@ mod tests {
         assert!(summary.safety_backup_name.is_empty());
         assert!(dst_profiles.path().join("SurgePilot-Host.dconf").exists());
         assert!(!dst_profiles.path().join("SurgePilot.dconf").exists());
+    }
+
+    #[test]
+    fn export_and_import_preserve_utf8_filenames() {
+        let src = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_profiles = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let cjk_name = "小飞象.conf";
+        fs::write(src.path().join(cjk_name), "[General]\nskip-proxy = 127.0.0.1\n").unwrap();
+
+        let zip_path = out_dir.path().join("utf8.zip");
+        let summary = export_bundle_from_dir(
+            src.path(),
+            &zip_path,
+            "小飞象",
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(summary.file_count, 1);
+
+        // Verify the central directory header marks UTF-8 (general purpose bit 11 = 0x0800)
+        let raw = fs::read(&zip_path).unwrap();
+        let needle = format!("profiles/{cjk_name}").into_bytes();
+        let entry_pos = raw
+            .windows(4)
+            .enumerate()
+            .find_map(|(i, w)| {
+                if w == [0x50, 0x4b, 0x01, 0x02] && i + 46 + needle.len() <= raw.len() {
+                    let name_len = u16::from_le_bytes([raw[i + 28], raw[i + 29]]) as usize;
+                    if name_len == needle.len() && &raw[i + 46..i + 46 + name_len] == needle.as_slice() {
+                        return Some(i);
+                    }
+                }
+                None
+            })
+            .expect("UTF-8 filename should exist in zip central directory");
+        let flags = u16::from_le_bytes([raw[entry_pos + 8], raw[entry_pos + 9]]);
+        assert_ne!(flags & 0x0800, 0, "zip UTF-8 flag bit 11 must be set");
+
+        // Inspect & import back
+        let plan = inspect_import_bundle_against_dir(&zip_path, dst_profiles.path()).unwrap();
+        let names: Vec<&str> = plan.items.iter().map(|i| i.file_name.as_str()).collect();
+        assert_eq!(names, vec![cjk_name]);
+
+        import_bundle_into_dir(
+            &zip_path,
+            dst_profiles.path(),
+            backups.path(),
+            &[cjk_name.to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join(cjk_name)).unwrap(),
+            "[General]\nskip-proxy = 127.0.0.1\n"
+        );
+    }
+
+    #[test]
+    fn import_reads_legacy_zip_with_utf8_filename_without_flag() {
+        let src = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_profiles = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let cjk_name = "小飞象.conf";
+        fs::create_dir_all(src.path().join("profiles")).unwrap();
+        fs::write(src.path().join("profiles").join(cjk_name), "legacy-utf8").unwrap();
+
+        let legacy_zip = out_dir.path().join("legacy.zip");
+        let status = Command::new("zip")
+            .current_dir(src.path())
+            .args(["-rq"])
+            .arg(&legacy_zip)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let plan = inspect_import_bundle_against_dir(&legacy_zip, dst_profiles.path()).unwrap();
+        let names: Vec<&str> = plan.items.iter().map(|i| i.file_name.as_str()).collect();
+        assert_eq!(names, vec![cjk_name]);
+
+        import_bundle_into_dir(
+            &legacy_zip,
+            dst_profiles.path(),
+            backups.path(),
+            &[cjk_name.to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join(cjk_name)).unwrap(),
+            "legacy-utf8"
+        );
     }
 }
