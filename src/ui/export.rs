@@ -197,27 +197,67 @@ impl SurgePilotApp {
                             app.saved = ws.clone();
                             app.workspace = ws;
                         }
-                        app.import_panel.open = false;
-                        let reload_note = if let Some(ref switched) = summary.switched_profile {
-                            format!(" · 已切换到 {switched}")
-                        } else if summary.reloaded_surge {
-                            " · Surge 已重载".to_string()
+                        if summary.warnings.is_empty() {
+                            app.import_panel.open = false;
+                            if !summary.deferred_subscriptions.is_empty() {
+                                let count = summary.deferred_subscriptions.len();
+                                app.switch_view(ActiveView::Subscriptions, cx);
+                                app.set_status(
+                                    format!(
+                                        "已导入并启用主配置；{count} 个订阅暂不可用已暂缓，可在上方卡片恢复或替换"
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                            } else {
+                                let reload_note = if let Some(ref switched) = summary.switched_profile {
+                                    format!(" · 已切换到 {switched}")
+                                } else if summary.reloaded_surge {
+                                    " · Surge 已重载".to_string()
+                                } else {
+                                    String::new()
+                                };
+                                let backup_note = if summary.safety_backup_name.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · 安全备份 {}", summary.safety_backup_name)
+                                };
+                                app.set_status(
+                                    format!(
+                                        "已导入 {} 个配置文件{reload_note}{backup_note}",
+                                        summary.restored_files.len()
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                            }
                         } else {
-                            String::new()
-                        };
-                        let backup_note = if summary.safety_backup_name.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · 安全备份 {}", summary.safety_backup_name)
-                        };
-                        app.set_status(
-                            format!(
-                                "已导入 {} 个配置文件{reload_note}{backup_note}",
+                            // Keep modal open so non-fatal warnings can be read fully
+                            // (toast auto-hides in a few seconds).
+                            let backup_note = if summary.safety_backup_name.is_empty() {
+                                "未生成安全备份".to_string()
+                            } else {
+                                format!("安全备份 {}", summary.safety_backup_name)
+                            };
+                            let details = summary
+                                .warnings
+                                .iter()
+                                .map(|w| format!("• {w}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            app.import_panel.error = Some(format!(
+                                "已写入 {} 个配置文件（{backup_note}），但部分生效步骤未完成：\n{details}",
                                 summary.restored_files.len()
-                            ),
-                            false,
-                            cx,
-                        );
+                            ));
+                            app.set_status(
+                                format!(
+                                    "已导入 {} 个文件，部分生效步骤未完成，请查看提示",
+                                    summary.restored_files.len()
+                                ),
+                                true,
+                                cx,
+                            );
+                        }
                     }
                     Err(e) => {
                         app.import_panel.error = Some(e.clone());
@@ -1115,12 +1155,21 @@ impl SurgePilotApp {
                         ),
                 )
                 .when(!is_redacted, |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(p.fg_muted)
-                            .child("导入前会自动创建 PreRestore_ 安全快照备份当前 Profiles，写入后自动重载 Surge；若重载失败会自动回滚。"),
-                    )
+                    let mut hint = if plan.active_profile.trim().is_empty() {
+                        "导入前会自动创建 PreRestore_ 安全快照备份当前 Profiles，写入后自动重载 Surge；若重载失败会自动回滚。".to_string()
+                    } else {
+                        format!(
+                            "导入前会自动创建 PreRestore_ 安全快照。写入后自动启用 SurgePilot 模块并切换主配置为「{}」；若订阅链接暂不可用，会先暂缓对应订阅让主配置正常启用，之后可在订阅页恢复或替换。",
+                            plan.active_profile.trim()
+                        )
+                    };
+                    if !plan.policy_group_selections.is_empty() {
+                        hint.push_str(&format!(
+                            " 主配置加载成功后将恢复 {} 个策略组的节点选择与出站模式。",
+                            plan.policy_group_selections.len()
+                        ));
+                    }
+                    el.child(div().text_xs().text_color(p.fg_muted).child(hint))
                 })
                 .into_any_element()
         } else {
@@ -1130,6 +1179,7 @@ impl SurgePilotApp {
         let modal = card(p)
             .w(px(540.))
             .max_w_full()
+            .max_h(px(760.))
             .p_5()
             .flex()
             .flex_col()
@@ -1190,7 +1240,7 @@ impl SurgePilotApp {
             .child(content)
             .when_some(panel.error.clone(), |el, err| {
                 el.child(
-                    h_flex()
+                    div()
                         .w_full()
                         .px_3()
                         .py_2()
@@ -1198,15 +1248,22 @@ impl SurgePilotApp {
                         .bg(p.danger.opacity(0.11))
                         .border_1()
                         .border_color(p.danger.opacity(0.32))
-                        .items_center()
-                        .gap_2()
                         .child(
-                            Icon::new(IconName::CircleAlert)
-                                .size(px(13.))
-                                .text_color(p.danger)
-                                .flex_shrink_0(),
-                        )
-                        .child(div().text_xs().text_color(p.danger).child(err)),
+                            div()
+                                .id("import-error-scroll")
+                                .test_support()
+                                .w_full()
+                                .max_h(px(160.))
+                                .overflow_y_scrollbar()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .text_color(p.danger)
+                                        .child(err),
+                                ),
+                        ),
                 )
             })
             .child(

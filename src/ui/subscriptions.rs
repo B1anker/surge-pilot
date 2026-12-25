@@ -1,8 +1,10 @@
 use super::style::{Palette, animated_panel, card, color_dot, spinning_icon};
 use super::*;
 use crate::surge::{
-    ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState, format_bytes,
-    format_compact_count, load_resource_preview, now_unix_secs, open_in_editor, reveal_in_finder,
+    DeferredSubscription, ExternalResource, ResourceContentPreview, ResourceSourceKind,
+    ResourceSyncState, apply_deferred_subscription_change, format_bytes, format_compact_count,
+    format_masked_source_url, list_deferred_subscriptions, load_resource_preview, now_unix_secs,
+    open_in_editor, reveal_in_finder,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -52,6 +54,8 @@ pub(super) struct Panel {
     pub sort: ResourceSort,
     pub query: Entity<InputState>,
     pub replacement: Option<(String, Entity<InputState>)>,
+    pub deferred_replacement: Option<(usize, String, Entity<InputState>)>,
+    pub deferred_busy: bool,
     replacing: bool,
     pub selected_id: Option<String>,
     pub select_seq: u64,
@@ -89,6 +93,8 @@ impl Panel {
             sort: ResourceSort::Default,
             query,
             replacement: None,
+            deferred_replacement: None,
+            deferred_busy: false,
             replacing: false,
             selected_id,
             select_seq: 1,
@@ -653,6 +659,9 @@ impl SurgePilotApp {
             None
         };
 
+        let deferred_subs = list_deferred_subscriptions(&self.workspace.active_profile_name);
+        let deferred_card = self.render_deferred_subscriptions_card(p, &deferred_subs, cx);
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -661,6 +670,7 @@ impl SurgePilotApp {
             .gap_3()
             .overflow_hidden()
             .child(topology)
+            .children(deferred_card)
             .child(
                 h_flex()
                     .flex_1()
@@ -671,6 +681,297 @@ impl SurgePilotApp {
                     .child(master)
                     .children(inspector),
             )
+    }
+
+    fn apply_deferred_change(
+        &mut self,
+        item: DeferredSubscription,
+        new_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.subs.deferred_busy {
+            self.set_status("请等待当前操作完成", true, cx);
+            return;
+        }
+        if self.dns.has_draft() {
+            self.set_status("请先保存或放弃 Host 草稿", true, cx);
+            return;
+        }
+        let profile = self.workspace.active_profile_name.clone();
+        let profile_for_task = profile.clone();
+        self.busy = true;
+        self.subs.deferred_busy = true;
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            apply_deferred_subscription_change(
+                &profile_for_task,
+                item.line_index,
+                &item.original_url,
+                new_url,
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy = false;
+                app.subs.deferred_busy = false;
+                app.backups = list_backups();
+                app.backups_panel.invalidate_caches();
+                match result {
+                    Ok(_) => {
+                        let ws = SurgeWorkspace::load();
+                        app.saved = ws.clone();
+                        app.workspace = ws;
+                        if !app.dns.has_draft() {
+                            app.dns.reload_from_disk();
+                        }
+                        app.subs.deferred_replacement = None;
+                        app.subs.invalidate_preview();
+                        app.external_resources = fetch_external_resources_with_groups(
+                            &app.workspace.active_profile_name,
+                            &app.workspace.groups,
+                        );
+                        app.set_status("已启用该订阅链接并刷新配置", false, cx);
+                    }
+                    Err(e) => {
+                        app.set_status(e, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_deferred_subscriptions_card(
+        &self,
+        p: Palette,
+        deferred: &[DeferredSubscription],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if deferred.is_empty() {
+            return None;
+        }
+
+        let rows: Vec<AnyElement> = deferred
+            .iter()
+            .map(|item| {
+                let url_label = if self.subs.privacy_mode {
+                    format_masked_source_url(&item.original_url, true)
+                } else {
+                    item.original_url.clone()
+                };
+                let key = format!("{}-{}", item.line_index, item.original_url);
+                let is_editing = self
+                    .subs
+                    .deferred_replacement
+                    .as_ref()
+                    .is_some_and(|(idx, url, _)| *idx == item.line_index && url == &item.original_url);
+                let busy = self.subs.deferred_busy || self.busy;
+
+                let buttons: AnyElement = if busy {
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(p.fg_muted)
+                        .child(spinning_icon(
+                            format!("deferred-spin-{key}"),
+                            px(12.),
+                            p.accent,
+                        ))
+                        .child("处理中…")
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("deferred-restore-{key}")))
+                                .test_support()
+                                .cursor_pointer()
+                                .text_color(p.accent)
+                                .hover(|s| s.underline())
+                                .child("恢复原链接")
+                                .on_click(cx.listener({
+                                    let item = item.clone();
+                                    move |app, _, _, cx| app.apply_deferred_change(item.clone(), None, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("deferred-replace-{key}")))
+                                .test_support()
+                                .cursor_pointer()
+                                .text_color(p.accent)
+                                .hover(|s| s.underline())
+                                .child("替换链接")
+                                .on_click(cx.listener({
+                                    let item = item.clone();
+                                    move |app, _, window, cx| {
+                                        let input = cx.new(|cx| {
+                                            InputState::new(window, cx)
+                                                .placeholder("粘贴新的订阅链接")
+                                        });
+                                        input.update(cx, |state, cx| {
+                                            state.set_masked(true, window, cx)
+                                        });
+                                        window.focus(&input.read(cx).focus_handle(cx), cx);
+                                        app.subs.deferred_replacement = Some((
+                                            item.line_index,
+                                            item.original_url.clone(),
+                                            input,
+                                        ));
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .into_any_element()
+                };
+
+                let mut row = v_flex()
+                    .w_full()
+                    .py_1p5()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(p.border.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.fg_secondary)
+                                    .truncate()
+                                    .child(url_label),
+                            )
+                            .child(buttons),
+                    );
+
+                if is_editing {
+                    if let Some((_, _, input)) = &self.subs.deferred_replacement {
+                        row = row.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(Input::new(input).mask_toggle())
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(p.fg_muted)
+                                                .child("确认后备份主配置并重启引擎下载；若仍失败会自动回滚。"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "deferred-cancel-{key}"
+                                                        )))
+                                                        .test_support()
+                                                        .cursor_pointer()
+                                                        .text_color(p.fg_secondary)
+                                                        .child("取消")
+                                                        .on_click(cx.listener(|app, _, _, cx| {
+                                                            app.subs.deferred_replacement = None;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "deferred-confirm-{key}"
+                                                        )))
+                                                        .test_support()
+                                                        .cursor_pointer()
+                                                        .bg(p.accent)
+                                                        .text_color(p.accent_fg)
+                                                        .px_3()
+                                                        .py_1p5()
+                                                        .rounded_md()
+                                                        .child("确认替换")
+                                                        .on_click(cx.listener({
+                                                            let item = item.clone();
+                                                            let input = input.clone();
+                                                            move |app, _, _, cx| {
+                                                                let value = input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .to_string();
+                                                                app.apply_deferred_change(
+                                                                    item.clone(),
+                                                                    Some(value),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        })),
+                                                ),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+
+                row.into_any_element()
+            })
+            .collect();
+
+        Some(
+            card(p)
+                .p_3()
+                .gap_2()
+                .flex_shrink_0()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .size(px(14.))
+                                .text_color(p.warning),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.fg)
+                                .child(format!("导入时暂缓的订阅（{} 个）", deferred.len())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.fg_muted)
+                                .child("原链接下载失败已暂时注释，主配置保持运行；可恢复或替换后自动下载启用。"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("deferred-subs-scroll")
+                        .w_full()
+                        .max_h(px(180.))
+                        .overflow_y_scrollbar()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_topology_overview(
