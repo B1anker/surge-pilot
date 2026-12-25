@@ -803,6 +803,58 @@ impl SurgePilotApp {
                                             .text_color(p.fg_muted),
                                     )
                                     .child("复制 [Rule]"),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("bk-open-import-btn")
+                                    .test_support()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .bg(p.surface)
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(p.fg_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_import_picker(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::FolderOpen)
+                                            .size(px(11.))
+                                            .text_color(p.fg_muted),
+                                    )
+                                    .child("导入配置"),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("bk-open-export-modal")
+                                    .test_support()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .bg(p.surface)
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(p.fg_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_export_modal(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::ExternalLink)
+                                            .size(px(11.))
+                                            .text_color(p.fg_muted),
+                                    )
+                                    .child("导出配置"),
                             ),
                     ),
             )

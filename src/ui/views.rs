@@ -3737,6 +3737,58 @@ impl SurgePilotApp {
                     )
                     .child(
                         h_flex()
+                            .id("final-open-import-btn")
+                            .test_support()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .bg(p.surface)
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(p.fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_import_picker(cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .size(px(12.))
+                                    .text_color(p.fg_muted),
+                            )
+                            .child("导入配置"),
+                    )
+                    .child(
+                        h_flex()
+                            .id("final-open-export-modal")
+                            .test_support()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .bg(p.surface)
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(p.fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_export_modal(cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::ExternalLink)
+                                    .size(px(12.))
+                                    .text_color(p.fg_muted),
+                            )
+                            .child("导出配置"),
+                    )
+                    .child(
+                        h_flex()
                             .id("copy-final-config")
                             .px_3()
                             .py_1p5()
