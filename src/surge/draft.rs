@@ -416,7 +416,7 @@ fn host_body(text: &str) -> Option<String> {
     Some(rest)
 }
 
-fn mask_config(text: &str) -> String {
+pub(crate) fn mask_config(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }

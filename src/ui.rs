@@ -1,5 +1,6 @@
 mod backups;
 mod dns;
+mod export;
 mod routes;
 pub mod style;
 mod subscriptions;
@@ -154,6 +155,8 @@ pub struct SurgePilotApp {
     dns: dns::Panel,
     subs: subscriptions::Panel,
     backups_panel: backups::Panel,
+    export_panel: export::Panel,
+    import_panel: export::ImportPanel,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -483,6 +486,8 @@ impl SurgePilotApp {
             dns,
             subs,
             backups_panel,
+            export_panel: export::Panel::new(),
+            import_panel: export::ImportPanel::new(),
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -3554,6 +3559,8 @@ impl Render for SurgePilotApp {
         let floating_draft = self.render_floating_draft_bar(p, cx);
         let toast = self.render_toast(p, cx);
         let readonly_banner = self.render_readonly_banner(p);
+        let export_modal = self.render_export_modal(p, cx);
+        let import_modal = self.render_import_modal(p, cx);
 
         h_flex()
             .key_context("SurgePilot")
@@ -3620,6 +3627,14 @@ impl Render for SurgePilotApp {
                 this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.import_panel.open {
+                    this.close_import_modal(cx);
+                    return;
+                }
+                if this.export_panel.open {
+                    this.close_export_modal(cx);
+                    return;
+                }
                 if this.bundles_open {
                     this.bundles_open = false;
                     this.selected_bundle_id = None;
@@ -3697,5 +3712,7 @@ impl Render for SurgePilotApp {
                     .children(floating_draft)
                     .children(toast),
             )
+            .children(export_modal)
+            .children(import_modal)
     }
 }

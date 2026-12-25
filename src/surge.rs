@@ -1,10 +1,15 @@
 pub mod backups;
+pub mod export;
 pub mod hosts;
 pub mod resources;
 pub use backups::{
     BackupEntry, BackupInspection, BackupKind, DiffFileStatus, DiffLineKind,
     create_surge_backup_with_note, delete_backup, diff_backup_against_live, list_backups,
     prune_old_auto_backups, read_backup_file_preview, restore_backup_to_live,
+};
+pub use export::{
+    ExportOptions, ExportPlan, ImportPlan, build_export_plan, default_export_filename,
+    export_bundle_to_path, import_bundle_to_live, inspect_import_bundle,
 };
 pub use resources::{
     ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,

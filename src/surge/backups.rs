@@ -129,12 +129,12 @@ struct BackupMeta {
     note: String,
 }
 
-fn surge_profiles_dir() -> PathBuf {
+pub(crate) fn surge_profiles_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join("Library/Application Support/Surge/Profiles")
 }
 
-fn managed_backups_dir() -> PathBuf {
+pub(crate) fn managed_backups_dir() -> PathBuf {
     support().join("backups")
 }
 
@@ -419,6 +419,25 @@ fn file_priority(name: &str) -> u8 {
     }
 }
 
+fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_contents(&from, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&from)?;
+            std::os::unix::fs::symlink(target, &to)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn create_surge_backup_with_note(note: &str) -> Result<String, String> {
     let src = surge_profiles_dir();
     if !src.is_dir() {
@@ -451,16 +470,9 @@ pub(crate) fn create_backup_from_dir(
         .create(&dst)
         .map_err(|e| format!("创建快照目录失败: {e}"))?;
 
-    let status = Command::new("cp")
-        .arg("-R")
-        .arg(format!("{}/", src_profiles.display()))
-        .arg(&dst)
-        .status()
-        .map_err(|e| format!("复制备份失败: {e}"))?;
-
-    if !status.success() {
+    if let Err(e) = copy_dir_contents(src_profiles, &dst) {
         let _ = fs::remove_dir_all(&dst);
-        return Err("cp 命令执行失败".to_string());
+        return Err(format!("复制备份失败: {e}"));
     }
 
     let trimmed_note = note.trim();
@@ -958,7 +970,7 @@ pub(crate) fn restore_backup_into_dir(
     })
 }
 
-fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = dst.parent().ok_or_else(|| "目标路径无效".to_string())?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("创建临时文件失败: {e}"))?;
@@ -972,7 +984,7 @@ fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn rollback_files(originals: &[(PathBuf, Option<Vec<u8>>)]) {
+pub(crate) fn rollback_files(originals: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, prev) in originals {
         match prev {
             Some(bytes) => {
