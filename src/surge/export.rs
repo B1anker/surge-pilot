@@ -600,6 +600,7 @@ pub struct ImportSummary {
     pub restored_files: Vec<String>,
     pub safety_backup_name: String,
     pub reloaded_surge: bool,
+    pub switched_profile: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -864,29 +865,55 @@ pub(crate) fn import_bundle_into_dir(
     }
 
     let mut reloaded_surge = false;
+    let mut switched_profile = None;
     if reload_surge {
-        let out = Command::new(SURGE_CLI_PATH)
-            .arg("reload")
-            .output()
-            .map_err(|e| {
-                rollback_files(&originals);
-                format!("调用 surge-cli 重载失败，已尝试回滚：{e}")
-            })?;
-        if !out.status.success() {
-            rollback_files(&originals);
-            let msg = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "Surge 重载失败，已回滚原配置：{}",
-                msg.trim()
-            ));
+        let target_profile = plan
+            .active_profile
+            .trim()
+            .strip_suffix(".conf")
+            .unwrap_or(plan.active_profile.trim());
+        let target_conf = format!("{target_profile}.conf");
+        let should_switch = !target_profile.is_empty()
+            && restored_files.iter().any(|f| f == &target_conf)
+            && super::get_live_active_profile_name().as_deref() != Some(target_profile);
+
+        if should_switch {
+            let switch_out = Command::new(SURGE_CLI_PATH)
+                .args(["profile", "switch", target_profile])
+                .output();
+            if let Ok(out) = switch_out
+                && out.status.success()
+            {
+                reloaded_surge = true;
+                switched_profile = Some(target_profile.to_string());
+            }
         }
-        reloaded_surge = true;
+
+        if !reloaded_surge {
+            let out = Command::new(SURGE_CLI_PATH)
+                .arg("reload")
+                .output()
+                .map_err(|e| {
+                    rollback_files(&originals);
+                    format!("调用 surge-cli 重载失败，已尝试回滚：{e}")
+                })?;
+            if !out.status.success() {
+                rollback_files(&originals);
+                let msg = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "Surge 重载失败，已回滚原配置：{}",
+                    msg.trim()
+                ));
+            }
+            reloaded_surge = true;
+        }
     }
 
     Ok(ImportSummary {
         restored_files,
         safety_backup_name,
         reloaded_surge,
+        switched_profile,
     })
 }
 

@@ -198,10 +198,12 @@ impl SurgePilotApp {
                             app.workspace = ws;
                         }
                         app.import_panel.open = false;
-                        let reload_note = if summary.reloaded_surge {
-                            " · Surge 已重载"
+                        let reload_note = if let Some(ref switched) = summary.switched_profile {
+                            format!(" · 已切换到 {switched}")
+                        } else if summary.reloaded_surge {
+                            " · Surge 已重载".to_string()
                         } else {
-                            ""
+                            String::new()
                         };
                         let backup_note = if summary.safety_backup_name.is_empty() {
                             String::new()
