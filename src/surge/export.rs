@@ -3,14 +3,19 @@ use super::backups::{
 };
 use super::draft::mask_config;
 use super::resources::{format_unix_local, now_unix_secs};
-use super::{SURGE_CLI_PATH, has_surge_cli};
+use super::{
+    PolicyGroup, SURGE_CLI_PATH, get_live_active_profile_name, get_live_policy_groups,
+    has_surge_cli,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zip::write::SimpleFileOptions;
 
 const SURGEPILOT_RULES_FILE: &str = "SurgePilot.dconf";
 const SURGEPILOT_HOST_FILE: &str = "SurgePilot-Host.dconf";
@@ -148,6 +153,10 @@ struct ExportManifest {
     include_surge_profiles: bool,
     files: Vec<ManifestFile>,
     subscriptions: Vec<ManifestSubscription>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    policy_group_selections: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outbound_mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -279,7 +288,10 @@ pub fn build_export_plan(active_profile_name: &str) -> ExportPlan {
     build_export_plan_in_dir(&dir, active_profile_name)
 }
 
-pub(crate) fn build_export_plan_in_dir(profiles_dir: &Path, active_profile_name: &str) -> ExportPlan {
+pub(crate) fn build_export_plan_in_dir(
+    profiles_dir: &Path,
+    active_profile_name: &str,
+) -> ExportPlan {
     let mut items = Vec::new();
     let mut subscription_count = 0usize;
 
@@ -384,17 +396,19 @@ fn build_restore_readme(manifest: &ExportManifest) -> String {
             "1. 将 `profiles/` 目录中的文件复制到新电脑的 `~/Library/Application Support/Surge/Profiles/`。"
                 .to_string(),
         );
-        lines.push(
-            "2. 在 Surge 中确认主配置及本地模块 `SurgePilot.sgmodule` 已启用，并执行重载。"
-                .to_string(),
-        );
-        lines.push(
-            "3. 打开 Surge Pilot，确认规则、DNS/Host 与外部订阅正常加载。"
-                .to_string(),
-        );
-        lines.push(
-            "4. 此包包含私有订阅链接和节点凭据，请妥善保管，不要公开分享。".to_string(),
-        );
+        if manifest.active_profile.trim().is_empty() {
+            lines.push(
+                "2. 在 Surge 中确认主配置及本地模块 `SurgePilot.sgmodule` 已启用，并执行重载。"
+                    .to_string(),
+            );
+        } else {
+            lines.push(format!(
+                "2. 在 Surge 中将主配置切换为 `{}`，确认本地模块 `SurgePilot.sgmodule` 已启用，并执行重载（若外部订阅尚未下载，请等待下载完成或重启 Surge 后再切换）。",
+                manifest.active_profile
+            ));
+        }
+        lines.push("3. 打开 Surge Pilot，确认规则、DNS/Host 与外部订阅正常加载。".to_string());
+        lines.push("4. 此包包含私有订阅链接和节点凭据，请妥善保管，不要公开分享。".to_string());
     }
 
     lines.push(String::new());
@@ -409,7 +423,10 @@ fn build_restore_readme(manifest: &ExportManifest) -> String {
         lines.push("## 检测到的订阅与外部规则源".to_string());
         lines.push(String::new());
         for s in &manifest.subscriptions {
-            lines.push(format!("- `[{}]` `{}` ({})", s.kind, s.value, s.source_file));
+            lines.push(format!(
+                "- `[{}]` `{}` ({})",
+                s.kind, s.value, s.source_file
+            ));
         }
     }
 
@@ -423,20 +440,51 @@ pub fn export_bundle_to_path(
     opts: &ExportOptions,
 ) -> Result<ExportSummary, String> {
     let profiles_dir = surge_profiles_dir();
-    export_bundle_from_dir(&profiles_dir, dest_zip, active_profile_name, opts)
+    let selections = collect_manual_group_selections(get_live_policy_groups());
+    let outbound_mode = get_live_outbound_mode();
+    export_bundle_from_dir_with_runtime(
+        &profiles_dir,
+        dest_zip,
+        active_profile_name,
+        opts,
+        selections,
+        outbound_mode,
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn export_bundle_from_dir(
     profiles_dir: &Path,
     dest_zip: &Path,
     active_profile_name: &str,
     opts: &ExportOptions,
 ) -> Result<ExportSummary, String> {
+    export_bundle_from_dir_with_runtime(
+        profiles_dir,
+        dest_zip,
+        active_profile_name,
+        opts,
+        BTreeMap::new(),
+        None,
+    )
+}
+
+fn export_bundle_from_dir_with_runtime(
+    profiles_dir: &Path,
+    dest_zip: &Path,
+    active_profile_name: &str,
+    opts: &ExportOptions,
+    policy_group_selections: BTreeMap<String, String>,
+    outbound_mode: Option<String>,
+) -> Result<ExportSummary, String> {
     if !opts.include_surgepilot && !opts.include_surge_profiles {
         return Err("请至少选择一类要导出的配置".to_string());
     }
     if !profiles_dir.is_dir() {
-        return Err(format!("未找到 Surge Profiles 目录：{}", profiles_dir.display()));
+        return Err(format!(
+            "未找到 Surge Profiles 目录：{}",
+            profiles_dir.display()
+        ));
     }
 
     let plan = build_export_plan_in_dir(profiles_dir, active_profile_name);
@@ -445,15 +493,10 @@ pub(crate) fn export_bundle_from_dir(
         return Err("当前选项下没有可导出的配置文件".to_string());
     }
 
-    let staging =
-        tempfile::tempdir().map_err(|e| format!("创建临时导出目录失败: {e}"))?;
-    let staged_profiles = staging.path().join("profiles");
-    fs::create_dir_all(&staged_profiles)
-        .map_err(|e| format!("创建 profiles 暂存目录失败: {e}"))?;
-
     let mut manifest_files = Vec::new();
     let mut subscriptions = Vec::new();
     let mut total_size_bytes = 0u64;
+    let mut entries_to_pack: Vec<(String, Vec<u8>)> = Vec::new();
 
     for item in selected {
         let raw_bytes = fs::read(&item.source_path)
@@ -473,14 +516,12 @@ pub(crate) fn export_bundle_from_dir(
             raw_bytes
         };
 
-        let dst_file = staged_profiles.join(&item.file_name);
-        fs::write(&dst_file, &out_bytes)
-            .map_err(|e| format!("写入暂存文件 {} 失败: {e}", item.file_name))?;
-
         let size = out_bytes.len() as u64;
         total_size_bytes = total_size_bytes.saturating_add(size);
+        let rel_path = format!("profiles/{}", item.file_name);
+        entries_to_pack.push((rel_path.clone(), out_bytes));
         manifest_files.push(ManifestFile {
-            path: format!("profiles/{}", item.file_name),
+            path: rel_path,
             file_name: item.file_name.clone(),
             category: item.category,
             description: item.category.description(),
@@ -500,16 +541,17 @@ pub(crate) fn export_bundle_from_dir(
         include_surge_profiles: opts.include_surge_profiles,
         files: manifest_files,
         subscriptions,
+        policy_group_selections,
+        outbound_mode: outbound_mode.and_then(|m| sanitize_outbound_mode(&m)),
     };
 
     let manifest_json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("生成 manifest.json 失败: {e}"))?;
-    fs::write(staging.path().join("manifest.json"), manifest_json)
-        .map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
-
-    let readme = build_restore_readme(&manifest);
-    fs::write(staging.path().join("RESTORE.md"), readme)
-        .map_err(|e| format!("写入 RESTORE.md 失败: {e}"))?;
+    entries_to_pack.push(("manifest.json".to_string(), manifest_json));
+    entries_to_pack.push((
+        "RESTORE.md".to_string(),
+        build_restore_readme(&manifest).into_bytes(),
+    ));
 
     // Ensure destination parent exists and normalize `.zip` extension
     let mut final_dest = dest_zip.to_path_buf();
@@ -532,30 +574,37 @@ pub(crate) fn export_bundle_from_dir(
     fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
 
     // Build zip to a sibling temp path so existing files aren't appended to or corrupted on error
-    let temp_zip_name = format!(
-        ".surge-pilot-export-{}-{}.tmp.zip",
-        std::process::id(),
-        ts
-    );
+    let temp_zip_name = format!(".surge-pilot-export-{}-{}.tmp.zip", std::process::id(), ts);
     let temp_zip = parent.join(temp_zip_name);
     if temp_zip.exists() {
         let _ = fs::remove_file(&temp_zip);
     }
 
-    let mut top_entries = vec!["RESTORE.md", "manifest.json", "profiles"];
-    top_entries.sort_unstable();
-    let status = Command::new("bsdtar")
-        .args(["--no-xattrs", "--format=zip", "--options=zip:hdrcharset=UTF-8", "-cf"])
-        .arg(&temp_zip)
-        .arg("-C")
-        .arg(staging.path())
-        .args(&top_entries)
-        .status()
-        .map_err(|e| format!("调用 bsdtar 打包失败: {e}"))?;
+    // Use the zip crate instead of Info-ZIP `zip` so UTF-8 filenames get the UTF-8 flag
+    // (bit 11) set, and avoid shell wildcard pitfalls entirely.
+    let write_result = (|| -> Result<(), String> {
+        let file = fs::File::create(&temp_zip).map_err(|e| format!("创建导出压缩包失败: {e}"))?;
+        let mut writer = zip::ZipWriter::new(file);
+        let entry_opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(if opts.redact_secrets { 0o644 } else { 0o600 });
+        for (name, bytes) in &entries_to_pack {
+            writer
+                .start_file(name.as_str(), entry_opts)
+                .map_err(|e| format!("写入压缩条目 {name} 失败: {e}"))?;
+            writer
+                .write_all(bytes)
+                .map_err(|e| format!("压缩 {name} 失败: {e}"))?;
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("完成 zip 打包失败: {e}"))?;
+        Ok(())
+    })();
 
-    if !status.success() {
+    if let Err(e) = write_result {
         let _ = fs::remove_file(&temp_zip);
-        return Err(format!("zip 打包失败（退出码：{:?}）", status.code()));
+        return Err(e);
     }
 
     if !opts.redact_secrets {
@@ -593,6 +642,8 @@ pub struct ImportPlan {
     pub redacted: bool,
     pub has_manifest: bool,
     pub items: Vec<ImportPlanItem>,
+    pub policy_group_selections: BTreeMap<String, String>,
+    pub outbound_mode: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -601,6 +652,15 @@ pub struct ImportSummary {
     pub safety_backup_name: String,
     pub reloaded_surge: bool,
     pub switched_profile: Option<String>,
+    /// Non-fatal follow-up issues (e.g. Surge could not switch to the exported main
+    /// profile even after deferring unreachable subscriptions).
+    pub warnings: Vec<String>,
+    /// Non-blocking notes (e.g. individual saved node choices whose nodes are not in
+    /// the current subscription yet). Never blocks the success UI.
+    pub notes: Vec<String>,
+    /// Remote `#!include` subscription URLs that could not be downloaded and were
+    /// temporarily commented out in the main profile so import could still succeed.
+    pub deferred_subscriptions: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -615,6 +675,10 @@ struct ImportManifest {
     redacted: bool,
     #[serde(default)]
     files: Vec<ImportManifestFile>,
+    #[serde(default)]
+    policy_group_selections: BTreeMap<String, String>,
+    #[serde(default)]
+    outbound_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -634,37 +698,72 @@ fn is_safe_profile_filename(name: &str) -> bool {
         && is_exportable_filename(name)
 }
 
-fn list_zip_entries(zip_path: &Path) -> Result<Vec<String>, String> {
+fn open_zip_archive(zip_path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
     if !zip_path.is_file() {
         return Err(format!("未找到导出包文件：{}", zip_path.display()));
     }
-    let out = Command::new("bsdtar")
-        .args(["--options=hdrcharset=UTF-8", "-tf"])
-        .arg(zip_path)
-        .output()
-        .map_err(|e| format!("调用 bsdtar 读取压缩包失败: {e}"))?;
-    if !out.status.success() {
-        return Err("无法读取 .zip 文件，请确认是有效的 Surge Pilot 导出包".to_string());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect())
+    let file = fs::File::open(zip_path).map_err(|e| format!("打开导出包失败: {e}"))?;
+    zip::ZipArchive::new(file)
+        .map_err(|e| format!("无法读取 .zip 文件，请确认是有效的 Surge Pilot 导出包：{e}"))
 }
 
-fn read_zip_entry(zip_path: &Path, entry: &str) -> Result<Vec<u8>, String> {
-    let out = Command::new("bsdtar")
-        .args(["--options=hdrcharset=UTF-8", "-xOf"])
-        .arg(zip_path)
-        .arg(entry)
-        .output()
-        .map_err(|e| format!("调用 bsdtar 读取 {entry} 失败: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("读取压缩包内 {entry} 失败"));
+/// Decodes an entry's filename from raw bytes. macOS Info-ZIP `zip` stores raw UTF-8
+/// bytes without the UTF-8 flag; `ZipFile::name()` alone would misread those as CP437.
+fn decode_zip_entry_name(
+    raw: &[u8],
+    fallback: zip::result::ZipResult<std::borrow::Cow<'_, str>>,
+) -> String {
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return utf8.to_string();
     }
-    Ok(out.stdout)
+    fallback
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned())
+}
+
+fn zip_entry_names_and_sizes(
+    archive: &zip::ZipArchive<fs::File>,
+) -> Result<Vec<(String, u64)>, String> {
+    let mut out = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index_data(i)
+            .map_err(|e| format!("读取压缩包目录失败: {e}"))?;
+        let name = decode_zip_entry_name(entry.name_raw(), entry.name());
+        if name.contains('\0') {
+            return Err("压缩包内包含非法文件名，已拒绝导入".to_string());
+        }
+        out.push((name, entry.size()));
+    }
+    Ok(out)
+}
+
+/// Reads a single entry by exact name match (never glob/wildcard matching).
+fn read_zip_entry_exact(
+    archive: &mut zip::ZipArchive<fs::File>,
+    target: &str,
+) -> Result<Vec<u8>, String> {
+    for i in 0..archive.len() {
+        let name = {
+            let entry = archive
+                .by_index_data(i)
+                .map_err(|e| format!("读取压缩包目录失败: {e}"))?;
+            if entry.is_dir() {
+                continue;
+            }
+            decode_zip_entry_name(entry.name_raw(), entry.name())
+        };
+        if name == target {
+            let mut file = archive
+                .by_index(i)
+                .map_err(|e| format!("读取压缩包内 {target} 失败: {e}"))?;
+            let mut buf = Vec::with_capacity(file.size().min(64 * 1024 * 1024) as usize);
+            file.read_to_end(&mut buf)
+                .map_err(|e| format!("解压 {target} 失败: {e}"))?;
+            return Ok(buf);
+        }
+    }
+    Err(format!("读取压缩包内 {target} 失败：未找到该条目"))
 }
 
 pub fn inspect_import_bundle(zip_path: &Path) -> Result<ImportPlan, String> {
@@ -676,18 +775,22 @@ pub(crate) fn inspect_import_bundle_against_dir(
     zip_path: &Path,
     profiles_dir: &Path,
 ) -> Result<ImportPlan, String> {
-    let entries = list_zip_entries(zip_path)?;
-    for e in &entries {
-        if e.starts_with('/') || e.split('/').any(|seg| seg == "..") {
+    let mut archive = open_zip_archive(zip_path)?;
+    let entries = zip_entry_names_and_sizes(&archive)?;
+    for (name, _) in &entries {
+        if name.starts_with('/')
+            || name.starts_with('\\')
+            || name.split(['/', '\\']).any(|seg| seg == "..")
+        {
             return Err("压缩包内包含不安全路径，已拒绝导入".to_string());
         }
     }
 
-    let has_manifest = entries.iter().any(|e| e == "manifest.json");
+    let has_manifest = entries.iter().any(|(e, _)| e == "manifest.json");
     let manifest = if has_manifest {
-        let bytes = read_zip_entry(zip_path, "manifest.json")?;
-        let parsed: ImportManifest = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("manifest.json 解析失败: {e}"))?;
+        let bytes = read_zip_entry_exact(&mut archive, "manifest.json")?;
+        let parsed: ImportManifest =
+            serde_json::from_slice(&bytes).map_err(|e| format!("manifest.json 解析失败: {e}"))?;
         Some(parsed)
     } else {
         None
@@ -698,19 +801,20 @@ pub(crate) fn inspect_import_bundle_against_dir(
         .map(|m| m.active_profile.clone())
         .unwrap_or_default();
     let mut items = Vec::new();
+    let mut seen_names = HashSet::new();
 
-    for entry in &entries {
+    for (entry, zip_size) in &entries {
         let Some(name) = entry.strip_prefix("profiles/") else {
             continue;
         };
-        if !is_safe_profile_filename(name) {
+        if !is_safe_profile_filename(name) || !seen_names.insert(name.to_string()) {
             continue;
         }
         let size_bytes = manifest
             .as_ref()
             .and_then(|m| m.files.iter().find(|f| f.file_name == name))
             .map(|f| f.size_bytes)
-            .unwrap_or(0);
+            .unwrap_or(*zip_size);
         let category = classify_file(name, &active_profile);
         let already_exists = profiles_dir.join(name).exists();
         items.push(ImportPlanItem {
@@ -723,7 +827,10 @@ pub(crate) fn inspect_import_bundle_against_dir(
     }
 
     if items.is_empty() {
-        return Err("导出包中没有可导入的 Surge 配置文件（profiles/*.conf|.dconf|.sgmodule|.list）".to_string());
+        return Err(
+            "导出包中没有可导入的 Surge 配置文件（profiles/*.conf|.dconf|.sgmodule|.list）"
+                .to_string(),
+        );
     }
 
     items.sort_by(|a, b| {
@@ -747,6 +854,11 @@ pub(crate) fn inspect_import_bundle_against_dir(
         redacted: manifest.as_ref().is_some_and(|m| m.redacted),
         has_manifest,
         items,
+        policy_group_selections: manifest
+            .as_ref()
+            .map(|m| m.policy_group_selections.clone())
+            .unwrap_or_default(),
+        outbound_mode: manifest.as_ref().and_then(|m| m.outbound_mode.clone()),
     })
 }
 
@@ -794,39 +906,20 @@ pub(crate) fn import_bundle_into_dir(
         targets.push(item.clone());
     }
 
-    fs::create_dir_all(profiles_dir)
-        .map_err(|e| format!("创建 Surge Profiles 目录失败: {e}"))?;
+    fs::create_dir_all(profiles_dir).map_err(|e| format!("创建 Surge Profiles 目录失败: {e}"))?;
 
-    // Extract archive into a temp dir after validating zip safety so UTF-8 and glob chars stay intact
-    let extract_dir = tempfile::tempdir().map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-    let extract_out = Command::new("bsdtar")
-        .args(["--no-same-owner", "--options=hdrcharset=UTF-8", "-xf"])
-        .arg(zip_path)
-        .arg("-C")
-        .arg(extract_dir.path())
-        .output()
-        .map_err(|e| format!("调用 bsdtar 解压压缩包失败: {e}"))?;
-    if !extract_out.status.success() {
-        let msg = String::from_utf8_lossy(&extract_out.stderr);
-        return Err(format!("解压导出包失败：{}", msg.trim()));
-    }
-
+    // Extract selected files into memory after verifying zip safety
+    let mut archive = open_zip_archive(zip_path)?;
     let mut payloads: Vec<(PathBuf, String, Vec<u8>)> = Vec::with_capacity(targets.len());
     for item in &targets {
-        let extracted = extract_dir.path().join(&item.rel_path);
-        let meta = fs::symlink_metadata(&extracted)
-            .map_err(|_| format!("导出包中未找到文件：{}", item.file_name))?;
-        if !meta.file_type().is_file() {
-            return Err(format!("导出包内条目类型不安全：{}", item.file_name));
-        }
-        let bytes =
-            fs::read(&extracted).map_err(|e| format!("读取解压文件 {} 失败: {e}", item.file_name))?;
+        let bytes = read_zip_entry_exact(&mut archive, &item.rel_path)?;
         payloads.push((
             profiles_dir.join(&item.file_name),
             item.file_name.clone(),
             bytes,
         ));
     }
+    drop(archive);
 
     // Create PreRestore_<nanos> safety snapshot before mutating live Profiles
     let safety_backup_name = if profiles_dir.is_dir()
@@ -865,48 +958,157 @@ pub(crate) fn import_bundle_into_dir(
     }
 
     let mut reloaded_surge = false;
-    let mut switched_profile = None;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut deferred_subscriptions: Vec<String> = Vec::new();
+    let mut switched_profile: Option<String> = None;
     if reload_surge {
-        let target_profile = plan
-            .active_profile
-            .trim()
-            .strip_suffix(".conf")
-            .unwrap_or(plan.active_profile.trim());
-        let target_conf = format!("{target_profile}.conf");
-        let should_switch = !target_profile.is_empty()
-            && restored_files.iter().any(|f| f == &target_conf)
-            && super::get_live_active_profile_name().as_deref() != Some(target_profile);
-
-        if should_switch {
-            let switch_out = Command::new(SURGE_CLI_PATH)
-                .args(["profile", "switch", target_profile])
-                .output();
-            if let Ok(out) = switch_out
-                && out.status.success()
+        // Local modules placed in Profiles/ are disabled by default in Surge. Surge Pilot's
+        // live draft check requires SurgePilot.sgmodule to be enabled (`Enabled: yes`).
+        if profiles_dir.join(SURGEPILOT_MODULE_FILE).is_file() {
+            match Command::new(SURGE_CLI_PATH)
+                .args(["module", "enable", "Surge Pilot 路由覆写"])
+                .output()
             {
-                reloaded_surge = true;
-                switched_profile = Some(target_profile.to_string());
+                Ok(out) if out.status.success() => {}
+                Ok(out) => warnings.push(format!(
+                    "已写入文件，但启用 SurgePilot 本地模块失败：{}",
+                    short_cli_message(&out.stderr)
+                )),
+                Err(e) => warnings.push(format!("调用 surge-cli 启用本地模块失败：{e}")),
             }
         }
 
-        if !reloaded_surge {
-            let out = Command::new(SURGE_CLI_PATH)
-                .arg("reload")
-                .output()
-                .map_err(|e| {
-                    rollback_files(&originals);
-                    format!("调用 surge-cli 重载失败，已尝试回滚：{e}")
-                })?;
-            if !out.status.success() {
-                rollback_files(&originals);
-                let msg = String::from_utf8_lossy(&out.stderr);
-                return Err(format!(
-                    "Surge 重载失败，已回滚原配置：{}",
-                    msg.trim()
+        let target_profile = sanitize_active_profile_name(&plan.active_profile).filter(|name| {
+            is_safe_profile_filename(&format!("{name}.conf"))
+                && profiles_dir.join(format!("{name}.conf")).is_file()
+        });
+
+        let mut on_target_profile = true;
+        if let Some(target) = &target_profile {
+            let target_conf = profiles_dir.join(format!("{target}.conf"));
+            let try_switch_and_reload = |reloaded: &mut bool| -> bool {
+                if !switch_live_profile_and_verify(target) {
+                    return false;
+                }
+                match Command::new(SURGE_CLI_PATH).arg("reload").output() {
+                    Ok(o) if o.status.success() => {
+                        *reloaded = true;
+                        get_live_active_profile_name().as_deref() == Some(target.as_str())
+                    }
+                    _ => false,
+                }
+            };
+
+            let mut ok = try_switch_and_reload(&mut reloaded_surge);
+            if !ok {
+                // Surge's linked-profile download queue can wedge after repeated failures;
+                // restarting the engine once clears it and retries pending downloads.
+                let _ = Command::new(SURGE_CLI_PATH).arg("restart-engine").output();
+                ok = try_switch_and_reload(&mut reloaded_surge);
+            }
+
+            if !ok {
+                // Subscription still unreachable: comment out remote #!include lines with a
+                // recoverable marker so the main profile loads and import succeeds.
+                let original_text = fs::read_to_string(&target_conf).unwrap_or_default();
+                let (deferred_text, urls) = defer_remote_includes(&original_text);
+                if !urls.is_empty() {
+                    if atomic_write(&target_conf, deferred_text.as_bytes()).is_ok()
+                        && try_switch_and_reload(&mut reloaded_surge)
+                    {
+                        deferred_subscriptions = urls;
+                        ok = true;
+                    } else {
+                        let _ = atomic_write(&target_conf, original_text.as_bytes());
+                    }
+                }
+            }
+
+            on_target_profile =
+                ok && get_live_active_profile_name().as_deref() == Some(target.as_str());
+            if !on_target_profile {
+                let current = get_live_active_profile_name().unwrap_or_else(|| "未知".into());
+                warnings.push(format!(
+                    "未能切换主配置为「{target}」（当前仍为「{current}」），已写入的配置文件已保留。"
                 ));
             }
-            reloaded_surge = true;
+        } else {
+            match Command::new(SURGE_CLI_PATH).arg("reload").output() {
+                Ok(o) if o.status.success() => reloaded_surge = true,
+                Ok(o) => {
+                    rollback_files(&originals);
+                    return Err(format!(
+                        "Surge 重载失败，已回滚原配置：{}",
+                        short_cli_message(&o.stderr)
+                    ));
+                }
+                Err(e) => {
+                    rollback_files(&originals);
+                    return Err(format!("调用 surge-cli 重载失败，已回滚原配置：{e}"));
+                }
+            }
         }
+
+        // Restore outbound mode and manual policy group selections only when the
+        // expected profile is actually loaded and Surge reloaded successfully.
+        if on_target_profile && reloaded_surge {
+            if let Some(mode) = plan
+                .outbound_mode
+                .as_deref()
+                .and_then(sanitize_outbound_mode)
+            {
+                match Command::new(SURGE_CLI_PATH)
+                    .args(["mode", "set", &mode])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => notes.push(format!(
+                        "出站模式（{mode}）未设置成功：{}",
+                        short_cli_message(&out.stderr)
+                    )),
+                    Err(e) => notes.push(format!("调用 surge-cli 设置出站模式失败：{e}")),
+                }
+            }
+
+            if !plan.policy_group_selections.is_empty() {
+                let live_groups = get_live_policy_groups();
+                let mut failed = Vec::new();
+                for (group, policy) in &plan.policy_group_selections {
+                    if group.trim().is_empty()
+                        || policy.trim().is_empty()
+                        || group.contains('\0')
+                        || policy.contains('\0')
+                    {
+                        continue;
+                    }
+                    let Some(info) = live_groups.iter().find(|g| &g.id == group) else {
+                        continue;
+                    };
+                    if !is_manual_select_kind(&info.kind) {
+                        continue;
+                    }
+                    match Command::new(SURGE_CLI_PATH)
+                        .args(["policy-group", "set", group, policy])
+                        .output()
+                    {
+                        Ok(out) if out.status.success() => {}
+                        _ => failed.push(group.clone()),
+                    }
+                }
+
+                if !failed.is_empty() {
+                    notes.push(format!(
+                        "以下策略组的节点选择未恢复（对应节点可能暂不在订阅中）：{}",
+                        failed.join("、")
+                    ));
+                }
+            }
+        }
+
+        switched_profile = target_profile.filter(|t| {
+            on_target_profile && get_live_active_profile_name().as_deref() == Some(t.as_str())
+        });
     }
 
     Ok(ImportSummary {
@@ -914,7 +1116,264 @@ pub(crate) fn import_bundle_into_dir(
         safety_backup_name,
         reloaded_surge,
         switched_profile,
+        warnings,
+        notes,
+        deferred_subscriptions,
     })
+}
+
+pub const DEFERRED_INCLUDE_MARKER: &str = "# SurgePilot-DEFERRED-INCLUDE: ";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredSubscription {
+    pub file_name: String,
+    pub line_index: usize,
+    pub original_url: String,
+}
+
+fn short_cli_message(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    let t = s.trim();
+    t.chars().take(160).collect()
+}
+
+fn remote_include_url(trimmed_line: &str) -> Option<&str> {
+    let rest = trimmed_line.strip_prefix("#!include")?.trim();
+    let url = rest.split_whitespace().next().unwrap_or("");
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// Comments out remote `#!include` lines so Surge can load the profile without needing
+/// to download those linked profiles first. Local `#!include` files are left untouched.
+fn defer_remote_includes(text: &str) -> (String, Vec<String>) {
+    let mut out = Vec::new();
+    let mut urls = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(url) = remote_include_url(trimmed) {
+            out.push(format!("{DEFERRED_INCLUDE_MARKER}{}", trimmed.trim_end()));
+            urls.push(url.to_string());
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    let mut joined = out.join("\n");
+    if text.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, urls)
+}
+
+fn parse_deferred_lines(file_name: &str, text: &str) -> Vec<DeferredSubscription> {
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let Some(orig) = line.trim().strip_prefix(DEFERRED_INCLUDE_MARKER) else {
+            continue;
+        };
+        if let Some(url) = remote_include_url(orig.trim()) {
+            out.push(DeferredSubscription {
+                file_name: file_name.to_string(),
+                line_index: idx,
+                original_url: url.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn deferred_line_replaced(
+    text: &str,
+    line_index: usize,
+    expected_url: &str,
+    new_url: Option<&str>,
+) -> Result<String, String> {
+    let target_url = match new_url {
+        Some(u) => {
+            let u = u.trim();
+            if !(u.starts_with("http://") || u.starts_with("https://"))
+                || u.chars().any(|c| c.is_whitespace() || c == '\0')
+            {
+                return Err(
+                    "请输入以 http:// 或 https:// 开头的有效链接（不能包含空格）".to_string(),
+                );
+            }
+            u.to_string()
+        }
+        None => expected_url.to_string(),
+    };
+
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let Some(line) = lines.get_mut(line_index) else {
+        return Err("配置内容已变化，请刷新后重试".to_string());
+    };
+    let matched = line
+        .trim()
+        .strip_prefix(DEFERRED_INCLUDE_MARKER)
+        .and_then(|orig| remote_include_url(orig.trim()))
+        == Some(expected_url);
+    if !matched {
+        return Err("该暂缓订阅已变化或已恢复，请刷新后重试".to_string());
+    }
+    *line = format!("#!include {target_url}");
+    let mut joined = lines.join("\n");
+    if text.ends_with('\n') {
+        joined.push('\n');
+    }
+    Ok(joined)
+}
+
+pub fn list_deferred_subscriptions(active_profile_name: &str) -> Vec<DeferredSubscription> {
+    if !is_safe_profile_filename(&format!("{active_profile_name}.conf")) {
+        return Vec::new();
+    }
+    let path = surge_profiles_dir().join(format!("{active_profile_name}.conf"));
+    fs::read_to_string(path)
+        .map(|text| parse_deferred_lines(&format!("{active_profile_name}.conf"), &text))
+        .unwrap_or_default()
+}
+
+/// Re-enables (`new_url: None`) or replaces a deferred subscription line in the active
+/// main profile, then restarts the engine so Surge downloads it immediately. Rolls back
+/// on failure so the currently running profile stays intact.
+pub fn apply_deferred_subscription_change(
+    active_profile_name: &str,
+    line_index: usize,
+    expected_url: &str,
+    new_url: Option<String>,
+) -> Result<Vec<DeferredSubscription>, String> {
+    let file_name = format!("{active_profile_name}.conf");
+    if active_profile_name.trim().is_empty() || !is_safe_profile_filename(&file_name) {
+        return Err("主配置名称无效".to_string());
+    }
+    let profiles_dir = surge_profiles_dir();
+    let path = profiles_dir.join(&file_name);
+    let original = fs::read(&path).map_err(|e| format!("读取主配置失败: {e}"))?;
+    let next_text = deferred_line_replaced(
+        &String::from_utf8_lossy(&original),
+        line_index,
+        expected_url,
+        new_url.as_deref(),
+    )?;
+
+    create_backup_from_dir(&profiles_dir, &managed_backups_dir(), "恢复/替换暂缓订阅前")
+        .map_err(|e| format!("创建备份失败: {e}"))?;
+    atomic_write(&path, next_text.as_bytes()).map_err(|e| format!("写入主配置失败: {e}"))?;
+
+    let _ = Command::new(SURGE_CLI_PATH).arg("restart-engine").output();
+
+    let mut activated = false;
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(800));
+        if get_live_active_profile_name().as_deref() != Some(active_profile_name) {
+            continue;
+        }
+        if let Ok(check) = Command::new(SURGE_CLI_PATH)
+            .arg("--check")
+            .arg(&path)
+            .output()
+        {
+            if check.status.success() {
+                activated = true;
+                break;
+            }
+        }
+    }
+
+    if !activated {
+        let _ = atomic_write(&path, &original);
+        let _ = Command::new(SURGE_CLI_PATH).arg("restart-engine").output();
+        return Err(
+            "新订阅链接暂时无法下载或未通过校验，已恢复为暂缓状态（主配置保持运行）".to_string(),
+        );
+    }
+
+    let _ = Command::new(SURGE_CLI_PATH).arg("reload").output();
+    Ok(list_deferred_subscriptions(active_profile_name))
+}
+
+fn is_manual_select_kind(kind: &str) -> bool {
+    kind.contains("手动选择") || kind.to_ascii_lowercase().contains("select")
+}
+
+fn collect_manual_group_selections(groups: Vec<PolicyGroup>) -> BTreeMap<String, String> {
+    groups
+        .into_iter()
+        .filter(|g| {
+            is_manual_select_kind(&g.kind) && !g.id.is_empty() && !g.selected_node.is_empty()
+        })
+        .map(|g| (g.id, g.selected_node))
+        .collect()
+}
+
+fn sanitize_outbound_mode(raw: &str) -> Option<String> {
+    let m = raw.trim().to_ascii_lowercase();
+    match m.as_str() {
+        "rule" | "direct" | "proxy" => Some(m),
+        _ => None,
+    }
+}
+
+fn parse_outbound_mode(text: &str) -> Option<String> {
+    let first = text.lines().next()?.trim();
+    let raw = first.strip_prefix("Mode:").unwrap_or(first);
+    sanitize_outbound_mode(raw)
+}
+
+fn get_live_outbound_mode() -> Option<String> {
+    if !has_surge_cli() {
+        return None;
+    }
+    let out = Command::new(SURGE_CLI_PATH)
+        .args(["mode", "get"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_outbound_mode(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn sanitize_active_profile_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let name = trimmed.strip_suffix(".conf").unwrap_or(trimmed).trim();
+    if name.is_empty() || name.contains(['/', '\\', '\0']) || name.starts_with('.') {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// `surge-cli switch-profile` returns `success` before Surge finishes loading. Surge
+/// silently falls back to the previous profile when linked external profiles cannot
+/// be downloaded, so verify via `profile current` over a stability window.
+fn switch_live_profile_and_verify(target: &str) -> bool {
+    if get_live_active_profile_name().as_deref() == Some(target) {
+        return true;
+    }
+    match Command::new(SURGE_CLI_PATH)
+        .args(["switch-profile", target])
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        _ => return false,
+    }
+    let mut stable_checks = 0u8;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(250));
+        if get_live_active_profile_name().as_deref() == Some(target) {
+            stable_checks += 1;
+            if stable_checks >= 6 {
+                return true;
+            }
+        } else {
+            stable_checks = 0;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1043,7 +1502,10 @@ mod tests {
         .unwrap();
 
         assert!(summary.redacted);
-        assert_eq!(summary.output_path, out_dir.path().join("redacted-export.zip"));
+        assert_eq!(
+            summary.output_path,
+            out_dir.path().join("redacted-export.zip")
+        );
 
         let main_conf = unzip_read(&summary.output_path, "profiles/AI - DNS Proxy.conf");
         assert!(!main_conf.contains("supersecret"));
@@ -1121,7 +1583,8 @@ mod tests {
                 .already_exists
         );
         assert!(
-            !plan.items
+            !plan
+                .items
                 .iter()
                 .find(|i| i.file_name == "providers.list")
                 .unwrap()
@@ -1223,6 +1686,336 @@ mod tests {
         assert!(summary.safety_backup_name.is_empty());
         assert!(dst_profiles.path().join("SurgePilot-Host.dconf").exists());
         assert!(!dst_profiles.path().join("SurgePilot.dconf").exists());
+        assert!(summary.warnings.is_empty());
+    }
+
+    #[test]
+    fn non_ascii_filenames_roundtrip_without_question_marks_or_collisions() {
+        let src = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_profiles = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+
+        fs::write(src.path().join("小飞象.conf"), "XFX_CONTENT").unwrap();
+        // Same UTF-8 byte length as 小飞象 (3 CJK chars = 9 bytes): used to collapse into ?????????.conf
+        fs::write(src.path().join("订阅猫.conf"), "SUB_CAT_CONTENT").unwrap();
+        fs::write(src.path().join("日本語.list"), "JA_LIST").unwrap();
+
+        let zip_path = out_dir.path().join("cn.zip");
+        export_bundle_from_dir(src.path(), &zip_path, "小飞象", &ExportOptions::default()).unwrap();
+
+        // New zip writer sets UTF-8 flag so Info-ZIP / Python also decode names properly.
+        let archive = open_zip_archive(&zip_path).unwrap();
+        let names = zip_entry_names_and_sizes(&archive).unwrap();
+        drop(archive);
+        assert!(names.iter().any(|(n, _)| n == "profiles/小飞象.conf"));
+
+        let plan = inspect_import_bundle_against_dir(&zip_path, dst_profiles.path()).unwrap();
+        let file_names: Vec<&str> = plan.items.iter().map(|i| i.file_name.as_str()).collect();
+        assert!(file_names.contains(&"小飞象.conf"), "got {file_names:?}");
+        assert!(file_names.contains(&"订阅猫.conf"), "got {file_names:?}");
+        assert!(file_names.contains(&"日本語.list"), "got {file_names:?}");
+        assert!(!file_names.iter().any(|n| n.contains('?')));
+
+        let selected: Vec<String> = plan.items.iter().map(|i| i.file_name.clone()).collect();
+        import_bundle_into_dir(
+            &zip_path,
+            dst_profiles.path(),
+            backups.path(),
+            &selected,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join("小飞象.conf")).unwrap(),
+            "XFX_CONTENT"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join("订阅猫.conf")).unwrap(),
+            "SUB_CAT_CONTENT"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join("日本語.list")).unwrap(),
+            "JA_LIST"
+        );
+    }
+
+    #[test]
+    fn legacy_unflagged_utf8_zip_entries_import_with_exact_names_and_contents() {
+        use zip::CompressionMethod;
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_profiles = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let zip_path = out_dir.path().join("legacy.zip");
+
+        // Build with ASCII placeholders of identical byte length, then patch raw UTF-8 bytes
+        // in both local and central headers -> flag_bits stays 0, like macOS Info-ZIP `zip`.
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file("profiles/xxxxxxxxx.conf", opts).unwrap();
+            writer.write_all(b"FIRST_XFX").unwrap();
+            writer.start_file("profiles/yyyyyyyyy.conf", opts).unwrap();
+            writer.write_all(b"SECOND_CAT").unwrap();
+            writer
+                .start_file(
+                    "manifest.json",
+                    opts.compression_method(CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer
+                .write_all(
+                    r#"{"active_profile":"AI - DNS Proxy","files":[{"file_name":"小飞象.conf","size_bytes":9}]}"#
+                        .as_bytes(),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        for (placeholder, utf8_name) in [
+            (
+                b"profiles/xxxxxxxxx.conf".as_slice(),
+                "profiles/小飞象.conf".as_bytes(),
+            ),
+            (
+                b"profiles/yyyyyyyyy.conf".as_slice(),
+                "profiles/订阅猫.conf".as_bytes(),
+            ),
+        ] {
+            assert_eq!(placeholder.len(), utf8_name.len());
+            let mut patched = Vec::new();
+            let mut rest = &buf[..];
+            while let Some(pos) = rest
+                .windows(placeholder.len())
+                .position(|w| w == placeholder)
+            {
+                patched.extend_from_slice(&rest[..pos]);
+                patched.extend_from_slice(utf8_name);
+                rest = &rest[pos + placeholder.len()..];
+            }
+            patched.extend_from_slice(rest);
+            buf = patched;
+        }
+
+        fs::write(&zip_path, &buf).unwrap();
+
+        let plan = inspect_import_bundle_against_dir(&zip_path, dst_profiles.path()).unwrap();
+        assert_eq!(plan.active_profile, "AI - DNS Proxy");
+        let xfx = plan
+            .items
+            .iter()
+            .find(|i| i.file_name == "小飞象.conf")
+            .expect("should find 小飞象.conf");
+        assert_eq!(xfx.size_bytes, 9);
+        assert!(plan.items.iter().any(|i| i.file_name == "订阅猫.conf"));
+
+        let selected = vec!["小飞象.conf".to_string(), "订阅猫.conf".to_string()];
+        import_bundle_into_dir(
+            &zip_path,
+            dst_profiles.path(),
+            backups.path(),
+            &selected,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join("小飞象.conf")).unwrap(),
+            "FIRST_XFX"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join("订阅猫.conf")).unwrap(),
+            "SECOND_CAT"
+        );
+        assert!(!dst_profiles.path().join("?????????.conf").exists());
+    }
+
+    #[test]
+    fn wildcard_characters_in_filenames_are_matched_literally() {
+        let src = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_profiles = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+
+        fs::write(src.path().join("a*b.conf"), "ONLY_STAR").unwrap();
+        fs::write(src.path().join("axxb.conf"), "PLAIN_X").unwrap();
+
+        let zip_path = out_dir.path().join("wild.zip");
+        export_bundle_from_dir(src.path(), &zip_path, "", &ExportOptions::default()).unwrap();
+
+        import_bundle_into_dir(
+            &zip_path,
+            dst_profiles.path(),
+            backups.path(),
+            &["a*b.conf".to_string(), "axxb.conf".to_string()],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join("a*b.conf")).unwrap(),
+            "ONLY_STAR"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_profiles.path().join("axxb.conf")).unwrap(),
+            "PLAIN_X"
+        );
+    }
+
+    #[test]
+    fn import_rejects_traversal_paths_and_sanitizes_manifest_profile() {
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_profiles = tempfile::tempdir().unwrap();
+        let zip_path = out_dir.path().join("evil.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("../evil.conf", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"bad").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(inspect_import_bundle_against_dir(&zip_path, dst_profiles.path()).is_err());
+
+        assert_eq!(sanitize_active_profile_name("../../evil"), None);
+        assert_eq!(sanitize_active_profile_name("a/b"), None);
+        assert_eq!(sanitize_active_profile_name(""), None);
+        assert_eq!(
+            sanitize_active_profile_name("AI - DNS Proxy.conf"),
+            Some("AI - DNS Proxy".to_string())
+        );
+    }
+
+    #[test]
+    fn policy_group_selections_and_mode_roundtrip_in_manifest() {
+        let src = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_profiles = tempfile::tempdir().unwrap();
+
+        fs::write(
+            src.path().join("AI - DNS Proxy.conf"),
+            "[General]\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+
+        let groups = vec![
+            PolicyGroup {
+                id: "Proxy".to_string(),
+                label: "Proxy".to_string(),
+                kind: "手动选择策略组".to_string(),
+                selected_node: "🇭🇰 香港 01丨1x HK".to_string(),
+                options: vec![],
+            },
+            PolicyGroup {
+                id: "AI".to_string(),
+                label: "AI".to_string(),
+                kind: "手动选择策略组".to_string(),
+                selected_node: "🇺🇸 美国-纽约 01丨1x US".to_string(),
+                options: vec![],
+            },
+            PolicyGroup {
+                id: "DNS Relay".to_string(),
+                label: "DNS Relay".to_string(),
+                kind: "Fallback 策略组".to_string(),
+                selected_node: "DNS Relay US".to_string(),
+                options: vec![],
+            },
+        ];
+        let selections = collect_manual_group_selections(groups);
+        assert_eq!(selections.len(), 2, "fallback group must not be exported");
+        assert_eq!(
+            selections.get("AI").map(String::as_str),
+            Some("🇺🇸 美国-纽约 01丨1x US")
+        );
+
+        let zip_path = out_dir.path().join("with-selections.zip");
+        export_bundle_from_dir_with_runtime(
+            src.path(),
+            &zip_path,
+            "AI - DNS Proxy",
+            &ExportOptions::default(),
+            selections,
+            Some("rule".to_string()),
+        )
+        .unwrap();
+
+        let plan = inspect_import_bundle_against_dir(&zip_path, dst_profiles.path()).unwrap();
+        assert_eq!(
+            plan.outbound_mode.as_deref(),
+            Some("rule"),
+            "outbound_mode parsed from manifest"
+        );
+        assert_eq!(
+            plan.policy_group_selections
+                .get("Proxy")
+                .map(String::as_str),
+            Some("🇭🇰 香港 01丨1x HK")
+        );
+        assert!(!plan.policy_group_selections.contains_key("DNS Relay"));
+
+        assert_eq!(
+            parse_outbound_mode("Mode: rule\n"),
+            Some("rule".to_string())
+        );
+        assert_eq!(
+            parse_outbound_mode("Mode: proxy"),
+            Some("proxy".to_string())
+        );
+        assert_eq!(parse_outbound_mode("Mode: bogus"), None);
+        assert_eq!(parse_outbound_mode(""), None);
+    }
+
+    #[test]
+    fn deferred_remote_includes_are_marked_and_restorable() {
+        let input = "[Proxy]\nDNS Relay = ss, 1.1.1.1, 443\n#!include https://sub.example.com/a?token=1\n#!include local-nodes.conf\n\n[Host]\n#!include SurgePilot-Host.dconf\n#!include https://sub.example.com/hosts\n\n[Rule]\n#!include SurgePilot.dconf\n";
+        let (deferred, urls) = defer_remote_includes(input);
+        assert_eq!(
+            urls,
+            vec![
+                "https://sub.example.com/a?token=1",
+                "https://sub.example.com/hosts"
+            ]
+        );
+        // Local includes must remain active; deferred lines must be plain `#` comments.
+        assert!(deferred.contains("\n#!include local-nodes.conf\n"));
+        assert!(deferred.contains("\n#!include SurgePilot.dconf\n"));
+        assert!(
+            !deferred
+                .lines()
+                .any(|l| l.starts_with("#!include https://"))
+        );
+
+        let items = parse_deferred_lines("Main.conf", &deferred);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].original_url, "https://sub.example.com/a?token=1");
+
+        // Restore first original URL
+        let restored =
+            deferred_line_replaced(&deferred, items[0].line_index, &items[0].original_url, None)
+                .unwrap();
+        assert!(restored.contains("\n#!include https://sub.example.com/a?token=1\n"));
+        assert_eq!(parse_deferred_lines("Main.conf", &restored).len(), 1);
+
+        // Replace second URL with new one
+        let next = deferred_line_replaced(
+            &restored,
+            items[1].line_index,
+            &items[1].original_url,
+            Some("https://new.example.com/sub?token=abc"),
+        )
+        .unwrap();
+        assert!(next.contains("\n#!include https://new.example.com/sub?token=abc\n"));
+        assert_eq!(parse_deferred_lines("Main.conf", &next).len(), 0);
+
+        // Reject invalid URL and stale line index/url
+        assert!(deferred_line_replaced(input, 0, "https://x", Some("not-a-url")).is_err());
+        assert!(
+            deferred_line_replaced(&deferred, items[0].line_index, "https://wrong", None).is_err()
+        );
+        assert!(deferred_line_replaced(&deferred, 9999, &items[0].original_url, None).is_err());
     }
 
     #[test]
@@ -1232,16 +2025,16 @@ mod tests {
         let dst_profiles = tempfile::tempdir().unwrap();
         let backups = tempfile::tempdir().unwrap();
         let cjk_name = "小飞象.conf";
-        fs::write(src.path().join(cjk_name), "[General]\nskip-proxy = 127.0.0.1\n").unwrap();
-
-        let zip_path = out_dir.path().join("utf8.zip");
-        let summary = export_bundle_from_dir(
-            src.path(),
-            &zip_path,
-            "小飞象",
-            &ExportOptions::default(),
+        fs::write(
+            src.path().join(cjk_name),
+            "[General]\nskip-proxy = 127.0.0.1\n",
         )
         .unwrap();
+
+        let zip_path = out_dir.path().join("utf8.zip");
+        let summary =
+            export_bundle_from_dir(src.path(), &zip_path, "小飞象", &ExportOptions::default())
+                .unwrap();
         assert_eq!(summary.file_count, 1);
 
         // Verify the central directory header marks UTF-8 (general purpose bit 11 = 0x0800)
@@ -1253,7 +2046,9 @@ mod tests {
             .find_map(|(i, w)| {
                 if w == [0x50, 0x4b, 0x01, 0x02] && i + 46 + needle.len() <= raw.len() {
                     let name_len = u16::from_le_bytes([raw[i + 28], raw[i + 29]]) as usize;
-                    if name_len == needle.len() && &raw[i + 46..i + 46 + name_len] == needle.as_slice() {
+                    if name_len == needle.len()
+                        && &raw[i + 46..i + 46 + name_len] == needle.as_slice()
+                    {
                         return Some(i);
                     }
                 }

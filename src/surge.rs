@@ -8,12 +8,14 @@ pub use backups::{
     prune_old_auto_backups, read_backup_file_preview, restore_backup_to_live,
 };
 pub use export::{
-    ExportOptions, ExportPlan, ImportPlan, build_export_plan, default_export_filename,
-    export_bundle_to_path, import_bundle_to_live, inspect_import_bundle,
+    DeferredSubscription, ExportOptions, ExportPlan, ImportPlan, apply_deferred_subscription_change,
+    build_export_plan, default_export_filename, export_bundle_to_path, import_bundle_to_live,
+    inspect_import_bundle, list_deferred_subscriptions,
 };
 pub use resources::{
     ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
-    fetch_external_resources_with_groups, format_compact_count, load_resource_preview,
+    fetch_external_resources_with_groups, format_compact_count, format_masked_source_url,
+    load_resource_preview,
     now_unix_secs, open_in_editor, reveal_in_finder, update_external_resources,
 };
 use std::collections::HashMap;

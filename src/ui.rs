@@ -702,6 +702,7 @@ impl SurgePilotApp {
     pub(super) fn switch_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
         if self.active_view != view {
             self.subs.replacement = None;
+            self.subs.deferred_replacement = None;
             self.active_view = view;
             self.view_transition_seq = self.view_transition_seq.wrapping_add(1);
             // Stop any prior LiveTraffic polling loop immediately on view change
