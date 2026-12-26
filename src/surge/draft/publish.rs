@@ -1,3 +1,4 @@
+mod group_source;
 mod subscription;
 use super::*;
 type Result<T> = std::result::Result<T, String>;

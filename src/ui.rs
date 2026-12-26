@@ -1,6 +1,7 @@
 mod backups;
 mod dns;
 mod export;
+mod group_source;
 mod routes;
 pub mod style;
 mod subscriptions;
@@ -216,6 +217,8 @@ pub struct SurgePilotApp {
     apps_scanning: bool,
     expanded_group_nodes: Option<String>,
     group_expand_seq: u64,
+    group_source_modal: Option<String>,
+    group_source_applying: bool,
     testing_group_id: Option<String>,
     traffic_loading: bool,
     zoom_start: f32,
@@ -547,6 +550,8 @@ impl SurgePilotApp {
             apps_scanning: false,
             expanded_group_nodes: None,
             group_expand_seq: 0,
+            group_source_modal: None,
+            group_source_applying: false,
             testing_group_id: None,
             traffic_loading: false,
             zoom_start: 0.0,
@@ -3562,6 +3567,7 @@ impl Render for SurgePilotApp {
         let readonly_banner = self.render_readonly_banner(p);
         let export_modal = self.render_export_modal(p, cx);
         let import_modal = self.render_import_modal(p, cx);
+        let group_source_modal = self.render_group_source_modal(p, cx);
 
         h_flex()
             .key_context("SurgePilot")
@@ -3628,6 +3634,10 @@ impl Render for SurgePilotApp {
                 this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.group_source_modal.is_some() {
+                    this.close_group_source_modal(cx);
+                    return;
+                }
                 if this.import_panel.open {
                     this.close_import_modal(cx);
                     return;
@@ -3715,5 +3725,6 @@ impl Render for SurgePilotApp {
             )
             .children(export_modal)
             .children(import_modal)
+            .children(group_source_modal)
     }
 }
