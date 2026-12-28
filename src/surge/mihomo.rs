@@ -1,4 +1,5 @@
 pub mod convert;
+pub mod core;
 pub mod http;
 pub mod import;
 pub mod yaml;
@@ -76,7 +77,7 @@ pub fn is_mihomo_backend() -> bool {
 pub fn backend_display_name() -> &'static str {
     match active_backend() {
         BackendKind::Surge => "Surge",
-        BackendKind::Mihomo => "mihomo (FlClash)",
+        BackendKind::Mihomo => "mihomo",
     }
 }
 
@@ -92,6 +93,8 @@ pub struct MihomoSettings {
     pub config_file: String,
     #[serde(default)]
     pub prefer_mihomo: bool,
+    #[serde(default)]
+    pub core_path: String,
 }
 
 fn default_api_url() -> String {
@@ -110,6 +113,7 @@ impl Default for MihomoSettings {
             config_dir: default_mihomo_config_dir().to_string_lossy().into_owned(),
             config_file: default_config_file(),
             prefer_mihomo: cfg!(not(target_os = "macos")),
+            core_path: String::new(),
         }
     }
 }
@@ -215,7 +219,6 @@ pub fn load_settings() -> MihomoSettings {
     s
 }
 
-#[allow(dead_code)]
 pub fn save_settings(settings: &MihomoSettings) -> Result<(), String> {
     let path = settings_path();
     if let Some(parent) = path.parent() {
@@ -1684,6 +1687,7 @@ mod tests {
             config_dir: dir.path().to_string_lossy().into_owned(),
             config_file: "config.yaml".into(),
             prefer_mihomo: true,
+            core_path: String::new(),
         };
 
         let explain = explain_domain_with(&settings, "https://api.openai.com/v1/chat").unwrap();
