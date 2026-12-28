@@ -698,49 +698,51 @@ impl SurgePilotApp {
                                     ),
                             ),
                     )
-                    .child(div().w_full().h(px(1.)).bg(p.border_strong.opacity(0.4)))
-                    .child(
-                        h_flex()
-                            .id("mihomo-core-autostart-toggle")
-                            .test_support()
-                            .w_full()
-                            .px_3p5()
-                            .py_2p5()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .when(!panel.busy, |el| {
-                                el.cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_mihomo_autostart(cx);
-                                    }))
-                            })
+                    .when(cfg!(target_os = "windows"), |el| {
+                        el.child(div().w_full().h(px(1.)).bg(p.border_strong.opacity(0.4)))
                             .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .flex_1()
-                                    .min_w_0()
+                                h_flex()
+                                    .id("mihomo-core-autostart-toggle")
+                                    .test_support()
+                                    .w_full()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(!panel.busy, |el| {
+                                        el.cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_mihomo_autostart(cx);
+                                            }))
+                                    })
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.fg)
-                                            .child("开机自启（含 TUN）"),
+                                        v_flex()
+                                            .gap_0p5()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.fg)
+                                                    .child("开机自启（含 TUN）"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.fg_muted)
+                                                    .child("登录后自动后台运行，不打开本应用也会启动"),
+                                            ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.fg_muted)
-                                            .child("登录后自动后台运行，不打开本应用也会启动"),
+                                        Switch::new("mihomo-core-autostart-switch")
+                                            .checked(panel.autostart_enabled)
+                                            .color(p.accent)
+                                            .accessibility_label("开机自启 mihomo"),
                                     ),
                             )
-                            .child(
-                                Switch::new("mihomo-core-autostart-switch")
-                                    .checked(panel.autostart_enabled)
-                                    .color(p.accent)
-                                    .accessibility_label("开机自启 mihomo"),
-                            ),
-                    ),
+                    }),
             )
             .child(
                 div()
