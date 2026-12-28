@@ -75,6 +75,7 @@ impl SurgePilotApp {
         self.mihomo_core_panel.error = None;
         self.import_panel.open = false;
         self.export_panel.open = false;
+        self.app_update_panel.open = false;
         cx.notify();
     }
 

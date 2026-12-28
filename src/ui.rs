@@ -1,3 +1,4 @@
+mod app_update;
 mod backups;
 mod dns;
 mod export;
@@ -63,6 +64,7 @@ actions!(
         SwitchView6,
         SwitchView7,
         SwitchView8,
+        CheckUpdates,
     ]
 );
 
@@ -84,6 +86,7 @@ pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.set_menus(vec![
         Menu::new("Surge Pilot").items([
+            MenuItem::action("检查更新与安装…", CheckUpdates),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("退出 Surge Pilot", Quit),
@@ -92,7 +95,10 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.set_menus(vec![
-        Menu::new("Surge Pilot").items([MenuItem::action("退出 Surge Pilot", Quit)]),
+        Menu::new("Surge Pilot").items([
+            MenuItem::action("检查更新与安装…", CheckUpdates),
+            MenuItem::action("退出 Surge Pilot", Quit),
+        ]),
         Menu::new("窗口").items([MenuItem::action("关闭窗口", CloseWindow)]),
     ]);
 
@@ -191,6 +197,7 @@ pub struct SurgePilotApp {
     export_panel: export::Panel,
     import_panel: export::ImportPanel,
     mihomo_core_panel: mihomo_core::MihomoCorePanel,
+    app_update_panel: app_update::AppUpdatePanel,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -533,6 +540,7 @@ impl SurgePilotApp {
             export_panel: export::Panel::new(),
             import_panel: export::ImportPanel::new(),
             mihomo_core_panel: mihomo_core::MihomoCorePanel::new(window, cx),
+            app_update_panel: app_update::AppUpdatePanel::new(window, cx),
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -645,6 +653,7 @@ impl SurgePilotApp {
         };
         app.rebuild_render_caches();
         app.ensure_apps_scanned(cx);
+        app.startup_update_checks(cx);
         if app.active_view == ActiveView::Dns {
             app.ensure_dns_initial_diagnosis(cx);
         }
@@ -2078,10 +2087,42 @@ impl SurgePilotApp {
                                                             .child("Surge Pilot"),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_size(px(10.))
-                                                            .text_color(p.fg_muted)
-                                                            .child(format!("v{APP_VERSION}")),
+                                                        h_flex()
+                                                            .id("sb-version-update-btn")
+                                                            .test_support()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(p.accent_soft))
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.open_app_update_modal(window, cx);
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.))
+                                                                    .text_color(if self.app_update_panel.update_info.is_some() {
+                                                                        p.accent
+                                                                    } else {
+                                                                        p.fg_muted
+                                                                    })
+                                                                    .child(if self.app_update_panel.update_info.is_some() {
+                                                                        format!("v{APP_VERSION} 可更新")
+                                                                    } else {
+                                                                        format!("v{APP_VERSION}")
+                                                                    }),
+                                                            )
+                                                            .when(self.app_update_panel.update_info.is_some(), |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .w(px(5.))
+                                                                        .h(px(5.))
+                                                                        .rounded_full()
+                                                                        .bg(p.accent),
+                                                                )
+                                                            }),
                                                     ),
                                             )
                                             .child(
@@ -3672,7 +3713,7 @@ impl SurgePilotApp {
 }
 
 impl Render for SurgePilotApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_mode(self.is_dark);
 
         let body: AnyElement = match self.active_view {
@@ -3706,6 +3747,7 @@ impl Render for SurgePilotApp {
         let import_modal = self.render_import_modal(p, cx);
         let mihomo_core_modal = self.render_mihomo_core_modal(p, cx);
         let group_source_modal = self.render_group_source_modal(p, cx);
+        let app_update_modal = self.render_app_update_modal(window, p, cx);
 
         h_flex()
             .key_context("SurgePilot")
@@ -3768,12 +3810,19 @@ impl Render for SurgePilotApp {
                     cx.notify();
                 }
             }))
+            .on_action(cx.listener(|this, _: &CheckUpdates, window, cx| {
+                this.open_app_update_modal(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
                 this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.group_source_modal.is_some() {
                     this.close_group_source_modal(cx);
+                    return;
+                }
+                if this.app_update_panel.open {
+                    this.close_app_update_modal(cx);
                     return;
                 }
                 if this.mihomo_core_panel.open {
@@ -3869,5 +3918,6 @@ impl Render for SurgePilotApp {
             .children(import_modal)
             .children(mihomo_core_modal)
             .children(group_source_modal)
+            .children(app_update_modal)
     }
 }

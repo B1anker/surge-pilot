@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod apps;
 mod platform;
 mod surge;
@@ -6,8 +8,72 @@ mod ui;
 use gpui_kit::*;
 use ui::SurgePilotApp;
 
+/// CLI flags still print to an already-open terminal on Windows, while double-clicking
+/// `surge-pilot.exe` from Explorer never opens a black console window.
+#[cfg(target_os = "windows")]
+fn attach_parent_console_for_cli(args: &[String]) {
+    let is_cli = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--convert-surge" | "--check-live" | "--self-update-check" | "--self-update-stage"
+        )
+    });
+    if is_cli {
+        unsafe extern "system" {
+            fn AttachConsole(dwProcessId: u32) -> i32;
+        }
+        unsafe {
+            AttachConsole(u32::MAX);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console_for_cli(_args: &[String]) {}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    attach_parent_console_for_cli(&args);
+    if let Some(pos) = args.iter().position(|a| a == "--self-update-check") {
+        let _ = pos;
+        match surge::desktop::check_latest_windows_update() {
+            Ok(Some(info)) => println!(
+                "发现新版本 {}：{} ({} bytes)",
+                info.tag, info.asset_name, info.asset_size
+            ),
+            Ok(None) => println!(
+                "当前已是最新版 v{}",
+                env!("CARGO_PKG_VERSION")
+            ),
+            Err(e) => {
+                eprintln!("检查更新失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--self-update-stage") {
+        let Some(dst) = args.get(pos + 1) else {
+            eprintln!("用法: surge-pilot --self-update-stage <staging_dir>");
+            std::process::exit(2);
+        };
+        let dir = std::path::PathBuf::from(dst);
+        let res = surge::desktop::check_latest_windows_update().and_then(|latest| {
+            let info = match latest {
+                Some(info) => info,
+                None => surge::desktop::fetch_latest_windows_release()?,
+            };
+            surge::desktop::download_and_stage(&info, &dir)
+        });
+        match res {
+            Ok(exe) => println!("更新包已下载、校验并解压: {}", exe.display()),
+            Err(e) => {
+                eprintln!("下载/解压更新包失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--convert-surge") {
         let Some(src) = args.get(pos + 1) else {
             eprintln!("用法: surge-pilot --convert-surge <surge.conf 或 export.zip> [output.yaml]");
