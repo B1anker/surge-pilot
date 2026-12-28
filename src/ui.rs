@@ -3136,6 +3136,62 @@ impl SurgePilotApp {
                                     .child("mihomo 内核"),
                             )
                         })
+                        .when(cfg!(target_os = "windows"), |el| {
+                            let has_update = self.app_update_panel.update_info.is_some();
+                            let checking = self.app_update_panel.checking;
+                            let label = if has_update {
+                                format!("更新到 {}", self.app_update_panel.latest_tag)
+                            } else if checking {
+                                "检查中…".to_string()
+                            } else {
+                                "检查更新".to_string()
+                            };
+                            el.child(
+                                h_flex()
+                                    .id("tb-check-update-btn")
+                                    .test_support()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if has_update { p.accent } else { p.border_strong })
+                                    .bg(if has_update { p.accent_soft } else { p.surface })
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(if has_update {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if has_update { p.accent } else { p.fg_secondary })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_app_update_modal(window, cx);
+                                    }))
+                                    .when(checking, |el| {
+                                        el.child(spinning_icon("tb-update-spin", px(12.), p.accent))
+                                    })
+                                    .when(!checking, |el| {
+                                        el.child(
+                                            Icon::new(IconName::RefreshCw)
+                                                .size(px(12.))
+                                                .text_color(if has_update { p.accent } else { p.fg_muted }),
+                                        )
+                                    })
+                                    .child(label)
+                                    .when(has_update, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(p.accent),
+                                        )
+                                    }),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .id("tb-final-export")
