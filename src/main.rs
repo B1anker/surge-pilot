@@ -173,9 +173,16 @@ fn main() {
         ui::bind_keys(cx);
         let workspace = surge::SurgeWorkspace::load();
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        // On Windows, GPUI's startup task otherwise calls ShowWindow before the request_frame
+        // callback is registered and before any frame is presented. Create hidden and activate
+        // after the first draw so `show_initially` presents frame 1 and only then calls ShowWindow.
+        let defer_initial_show = cfg!(target_os = "windows")
+            && std::env::var_os("GPUI_KIT_DRIVER").is_none();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(980.), px(640.))),
+            window_background: WindowBackgroundAppearance::Opaque,
+            show: !defer_initial_show,
             #[cfg(target_os = "macos")]
             titlebar: Some(TitlebarOptions {
                 title: None,
@@ -191,7 +198,16 @@ fn main() {
             ..Default::default()
         };
         open_window(options, cx, move |window, cx| {
-            cx.new(|cx| SurgePilotApp::new(workspace, window, cx))
+            let view = cx.new(|cx| SurgePilotApp::new(workspace, window, cx));
+            if defer_initial_show {
+                let win_handle = window.window_handle();
+                cx.defer(move |cx| {
+                    win_handle
+                        .update(cx, |_, window, _cx| window.activate_window())
+                        .ok();
+                });
+            }
+            view
         })
         .detach_and_log_err(cx);
         if std::env::var_os("GPUI_KIT_DRIVER").is_none() {

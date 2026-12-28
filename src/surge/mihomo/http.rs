@@ -5,13 +5,7 @@ use std::time::Duration;
 
 /// Creates a process command without flashing a console window on Windows.
 pub fn quiet_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd
+    crate::platform::quiet_command(program)
 }
 
 #[derive(Clone, Debug)]

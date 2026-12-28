@@ -9,6 +9,17 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 
+/// Builds a child process command that never opens a black console window on Windows.
+pub fn quiet_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Returns the per-user application support directory for Surge Pilot.
 ///
 /// Can be overridden via `SURGE_PILOT_SUPPORT_DIR` (useful for tests or portable installs).
@@ -213,7 +224,7 @@ pub fn open_in_editor(path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        let status = Command::new("cmd")
+        let status = quiet_command("cmd")
             .args(["/C", "start", ""])
             .arg(path)
             .status()
@@ -245,7 +256,7 @@ pub fn local_tz_offset_secs() -> i64 {
     *OFFSET.get_or_init(|| {
         #[cfg(target_os = "windows")]
         {
-            if let Ok(out) = Command::new("powershell")
+            if let Ok(out) = quiet_command("powershell")
                 .args([
                     "-NoProfile",
                     "-NonInteractive",

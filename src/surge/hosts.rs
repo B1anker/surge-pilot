@@ -918,7 +918,7 @@ fn probe_doh(query: &str) -> UpstreamProbe {
     ];
     for (label, url) in endpoints {
         let started = Instant::now();
-        let out = Command::new(crate::platform::curl_bin())
+        let out = crate::platform::quiet_command(crate::platform::curl_bin())
             .args([
                 "-sS",
                 "--max-time",
@@ -1048,7 +1048,7 @@ fn fetch_ip_geolocations(ips: &[String]) -> HashMap<String, String> {
     let Ok(payload) = serde_json::to_string(&public_ips) else {
         return HashMap::new();
     };
-    let Ok(out) = Command::new(crate::platform::curl_bin())
+    let Ok(out) = crate::platform::quiet_command(crate::platform::curl_bin())
         .args([
             "-sS",
             "--max-time",

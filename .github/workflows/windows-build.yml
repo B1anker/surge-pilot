@@ -34,25 +34,46 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release --target x86_64-pc-windows-msvc
 
-      - name: Package Windows bundle
+      - name: Package Windows installer and zip
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $exe = "target/x86_64-pc-windows-msvc/release/surge-pilot.exe"
           $pkg = "target/windows-pkg"
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/surge-pilot.exe" "$pkg/surge-pilot.exe"
+          Copy-Item $exe "$pkg/surge-pilot.exe"
           Copy-Item "docs/windows-mihomo.md" "$pkg/README-Windows.md"
           Copy-Item "assets/AppIcon.ico" "$pkg/AppIcon.ico"
-          Copy-Item "scripts/Install.cmd" "$pkg/Install.cmd"
           $zip = "target/Surge-Pilot-$version-windows-x86_64.zip"
           Compress-Archive -Path "$pkg/*" -DestinationPath $zip -Force
+
+          $stage = "target/installer-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe "$stage/surge-pilot.exe"
+          Copy-Item "docs/windows-mihomo.md" "$stage/README-Windows.md"
+          $isccCandidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ }
+          if (-not $isccCandidates) {
+            choco install innosetup -y --no-progress
+            $isccCandidates = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ }
+          }
+          if (-not $isccCandidates) { throw "ISCC.exe not found" }
+          & @($isccCandidates)[0] "/DAppVersion=$version" "installer\SurgePilot.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = "target/Surge-Pilot-Setup-$version.exe"
           "WIN_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WIN_SETUP=$setup" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: Surge-Pilot-windows-x86_64
-          path: ${{ env.WIN_ZIP }}
+          path: |
+            ${{ env.WIN_ZIP }}
+            ${{ env.WIN_SETUP }}
           if-no-files-found: error
 
       - name: Publish to GitHub Release on tag
@@ -66,4 +87,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --title "Surge Pilot $tag" --generate-notes
           }
-          gh release upload $tag "${{ env.WIN_ZIP }}" --clobber
+          gh release upload $tag "${{ env.WIN_ZIP }}" "${{ env.WIN_SETUP }}" --clobber
