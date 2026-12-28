@@ -1500,6 +1500,19 @@ impl SurgePilotApp {
         self.set_status("已复制单条规则语法到剪贴板", false, cx);
     }
 
+    pub(super) fn copy_text_value(
+        &mut self,
+        label: &str,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        if value.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        self.set_status(format!("已复制{label}：{value}"), false, cx);
+    }
+
     pub(super) fn copy_final_config(&mut self, cx: &mut Context<Self>) {
         let content = self.workspace.render_final_config(false);
         if content.is_empty() {
