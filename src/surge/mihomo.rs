@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod convert;
 pub mod core;
 pub mod http;

@@ -15,6 +15,16 @@ fn child_slot() -> &'static Mutex<Option<Child>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+/// Path where Surge Pilot stores its own downloaded mihomo binary for `config_dir`.
+pub fn managed_core_path(config_dir: &Path) -> PathBuf {
+    let name = if cfg!(target_os = "windows") {
+        "mihomo.exe"
+    } else {
+        "mihomo"
+    };
+    config_dir.join("core").join(name)
+}
+
 /// Finds a standalone mihomo executable for `-t` precheck and independent hosting.
 pub fn find_core_binary() -> Option<PathBuf> {
     let saved = super::load_settings();
@@ -26,6 +36,29 @@ pub fn find_core_binary() -> Option<PathBuf> {
     }
     if let Some(raw) = std::env::var_os("MIHOMO_CORE_PATH") {
         let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // Surge Pilot managed / bundled core locations take precedence over system-wide installs.
+    let core_file = if cfg!(target_os = "windows") {
+        "mihomo.exe"
+    } else {
+        "mihomo"
+    };
+    let mut candidates: Vec<PathBuf> = vec![managed_core_path(&saved.config_dir_path())];
+    let default_managed = managed_core_path(&super::default_mihomo_config_dir());
+    if !candidates.contains(&default_managed) {
+        candidates.push(default_managed);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join(core_file));
+            candidates.push(exe_dir.join("core").join(core_file));
+        }
+    }
+    for p in candidates {
         if p.is_file() {
             return Some(p);
         }
@@ -241,9 +274,19 @@ fn tail_file(path: &Path, max_lines: usize) -> String {
 /// Starts a standalone mihomo process for `config_path` (outside `.lock`) and waits for
 /// its External Controller API to become reachable.
 pub fn start_independent_core(config_path: &Path) -> Result<String, String> {
-    let core = find_core_binary().ok_or_else(|| {
-        "未找到 mihomo 内核可执行文件（可在「mihomo 内核」面板指定路径，或用 winget install --id MetaCubeX.Mihomo 安装）".to_string()
-    })?;
+    let core = match find_core_binary() {
+        Some(p) => p,
+        None => download_official_core(
+            config_path
+                .parent()
+                .unwrap_or_else(|| Path::new(".")),
+        )
+        .map_err(|e| {
+            format!(
+                "未找到 mihomo 内核，且自动从官方仓库下载失败：{e}\n也可手动 winget install --id MetaCubeX.Mihomo 安装后重试。"
+            )
+        })?,
+    };
     let config_dir = config_path
         .parent()
         .map(Path::to_path_buf)
@@ -271,7 +314,24 @@ pub fn start_independent_core(config_path: &Path) -> Result<String, String> {
         }
     }
 
-    let log_path = config_dir.join("mihomo-core.log");
+    // Adopt an already-running mihomo that belongs to our PID file and serves our API.
+    if super::is_api_reachable() {
+        if let Ok(raw) = fs::read_to_string(pid_file_for(&config_dir)) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                if pid_is_mihomo(pid) {
+                    return Ok(format!("独立 mihomo 内核已在运行 (PID {pid})，External Controller 已就绪"));
+                }
+            }
+        }
+    }
+
+    let yaml_text = fs::read_to_string(config_path).unwrap_or_default();
+    let needs_admin = cfg!(target_os = "windows") && super::autostart::yaml_tun_enabled(&yaml_text);
+    if needs_admin && !super::autostart::is_elevated() {
+        return start_independent_core_elevated(&core, &config_dir, config_path, &log_file_name(&config_dir));
+    }
+
+    let log_path = log_file_name(&config_dir);
     let out = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -398,6 +458,16 @@ fn stop_pid(pid: u32) -> Result<(), String> {
         let _ = quiet_command("taskkill")
             .args(["/PID", &pid.to_string(), "/F"])
             .output();
+        // If mihomo runs elevated (e.g. TUN mode), normal taskkill fails with access denied.
+        std::thread::sleep(Duration::from_millis(300));
+        if pid_is_mihomo(pid) {
+            let script = format!(
+                "Stop-Process -Id {pid} -Force -ErrorAction Stop"
+            );
+            super::autostart::run_one_shot_task_ps(&script, true).map_err(|e| {
+                format!("停止管理员权限运行的 mihomo (PID {pid}) 失败：{e}")
+            })?;
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -406,10 +476,315 @@ fn stop_pid(pid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn log_file_name(config_dir: &Path) -> PathBuf {
+    config_dir.join("mihomo-core.log")
+}
+
+#[cfg(target_os = "windows")]
+fn start_independent_core_elevated(
+    core: &Path,
+    config_dir: &Path,
+    config_path: &Path,
+    log_path: &Path,
+) -> Result<String, String> {
+    let launch_result = config_dir.join(".elevated-launch-result.txt");
+    let _ = fs::remove_file(&launch_result);
+    let ps_arg = format!(
+        "@('-d','{}','-f','{}')",
+        ps_single(&config_dir.to_string_lossy()),
+        ps_single(&config_path.to_string_lossy())
+    );
+    let outer_script = format!(
+        "$ErrorActionPreference='Stop'; $r = '{}'; try {{ $p = Start-Process -FilePath '{}' -ArgumentList {} -WorkingDirectory '{}' -Verb RunAs -WindowStyle Hidden -PassThru; ('PID:' + $p.Id) | Out-File -FilePath $r -Encoding ascii }} catch {{ ('ERR: ' + $_.Exception.Message) | Out-File -FilePath $r -Encoding utf8 }}",
+        ps_single(&launch_result.to_string_lossy()),
+        ps_single(&core.to_string_lossy()),
+        ps_arg,
+        ps_single(&config_dir.to_string_lossy())
+    );
+    super::autostart::run_outer_ps(&outer_script, Duration::from_secs(120))?;
+
+    let raw = fs::read_to_string(&launch_result)
+        .map_err(|e| format!("提权启动 mihomo 未返回结果（可能取消了 UAC 提权）: {e}"))?;
+    let _ = fs::remove_file(&launch_result);
+    let text = raw.trim_start_matches('\u{feff}').trim().to_string();
+    let pid: u32 = text
+        .strip_prefix("PID:")
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| format!("提权启动 mihomo 失败：{}（开启 TUN 需要管理员权限）", text))?;
+    fs::write(pid_file_for(config_dir), pid.to_string()).ok();
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if super::is_api_reachable() {
+            return Ok(format!(
+                "已以管理员权限启动带 TUN 的独立 mihomo 内核 (PID {pid})，External Controller 已就绪"
+            ));
+        }
+        if !pid_is_mihomo(pid) {
+            let tail = tail_file(log_path, 25);
+            return Err(format!(
+                "提权启动的 mihomo 内核启动后退出（PID {pid}）。若配置文件开启了 TUN，请确认配置有效。\n日志尾部：\n{tail}"
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "等待带 TUN 的 mihomo External Controller 就绪超时（45 秒，PID {pid}）。日志尾部：\n{}",
+                tail_file(log_path, 25)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ps_single(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Downloads the official mihomo release zip into `<config_dir>/core/` and records it in settings.
+pub fn download_official_core(config_dir: &Path) -> Result<PathBuf, String> {
+    let (asset_prefix_os, arch) = host_release_target()
+        .ok_or_else(|| "当前系统/架构暂不支持自动下载官方 mihomo 内核".to_string())?;
+    fs::create_dir_all(config_dir.join("core")).map_err(|e| format!("创建内核目录失败: {e}"))?;
+
+    let api_url = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
+    let meta_out = quiet_command(crate::platform::curl_bin())
+        .args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-time",
+            "30",
+            "-A",
+            "Surge-Pilot",
+            "-H",
+            "Accept: application/vnd.github+json",
+            api_url,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("请求 mihomo 官方版本信息失败: {e}"))?;
+    if !meta_out.status.success() {
+        let err = String::from_utf8_lossy(&meta_out.stderr);
+        return Err(format!("获取 mihomo 最新版本信息失败（请检查网络/GitHub 访问）：{err}"));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&meta_out.stdout)
+        .map_err(|e| format!("解析 mihomo 版本信息失败: {e}"))?;
+    let assets = json
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or("mihomo Release 返回中没有 assets 列表")?;
+    let asset_names: Vec<String> = assets
+        .iter()
+        .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(str::to_string))
+        .collect();
+    let chosen_name = pick_mihomo_zip_asset_name(&asset_names, asset_prefix_os, arch)
+        .ok_or_else(|| format!("在 mihomo 官方最新 Release 中未找到匹配 {asset_prefix_os}-{arch} 的压缩包"))?;
+    let download_url = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(chosen_name.as_str()))
+        .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
+        .filter(|u| u.starts_with("https://github.com/"))
+        .ok_or_else(|| "官方下载地址校验未通过".to_string())?;
+
+    let stamp = chrono_lite_now();
+    let tmp_zip = config_dir
+        .join("core")
+        .join(format!(".mihomo-download-{stamp}.zip"));
+    let dl_out = quiet_command(crate::platform::curl_bin())
+        .args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--retry",
+            "2",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-time",
+            "300",
+            "-A",
+            "Surge-Pilot",
+            "-o",
+            &tmp_zip.to_string_lossy(),
+            download_url,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("下载 mihomo 内核压缩包失败: {e}"))?;
+    if !dl_out.status.success() {
+        let _ = fs::remove_file(&tmp_zip);
+        let err = String::from_utf8_lossy(&dl_out.stderr);
+        return Err(format!("下载 mihomo 内核压缩包失败：{err}"));
+    }
+
+    let target = extract_core_from_zip(&tmp_zip, &config_dir.join("core"))?;
+    let _ = fs::remove_file(&tmp_zip);
+
+    let mut settings = super::load_settings();
+    settings.core_path = target.to_string_lossy().into_owned();
+    super::save_settings(&settings).map_err(|e| format!("保存内核路径到设置失败: {e}"))?;
+    Ok(target)
+}
+
+fn host_release_target() -> Option<(&'static str, &'static str)> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        _ => return None,
+    };
+    let os = match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "darwin",
+        "linux" => "linux",
+        _ => return None,
+    };
+    Some((os, arch))
+}
+
+/// Picks the official mihomo zip asset name for `<os>-<arch>`, preferring the
+/// `compatible` build on amd64 for broader CPU compatibility.
+fn pick_mihomo_zip_asset_name(names: &[String], os: &str, arch: &str) -> Option<String> {
+    let base = format!("mihomo-{os}-{arch}");
+    let mut regular: Option<&str> = None;
+    let mut compatible: Option<&str> = None;
+    for n in names {
+        let lower = n.to_ascii_lowercase();
+        if !lower.ends_with(".zip") || !lower.starts_with(&base) {
+            continue;
+        }
+        let stem = lower.strip_suffix(".zip").unwrap_or(&lower);
+        let rest = &stem[base.len()..];
+        if rest.starts_with("-compatible-") {
+            if compatible.is_none() {
+                compatible = Some(n.as_str());
+            }
+        } else if rest.strip_prefix("-v").is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+            if regular.is_none() {
+                regular = Some(n.as_str());
+            }
+        }
+    }
+    compatible.or(regular).map(str::to_string)
+}
+
+fn extract_core_from_zip(zip_path: &Path, core_dir: &Path) -> Result<PathBuf, String> {
+    let file = fs::File::open(zip_path).map_err(|e| format!("打开下载的内核压缩包失败: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("解压 mihomo 压缩包失败: {e}"))?;
+    let mut chosen: Option<usize> = None;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let Ok(entry_name) = entry.name() else { continue; };
+        let Some(base) = Path::new(entry_name.as_ref()).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = base.to_ascii_lowercase();
+        if cfg!(target_os = "windows") {
+            if lower.starts_with("mihomo") && lower.ends_with(".exe") {
+                chosen = Some(i);
+                break;
+            }
+        } else if lower.starts_with("mihomo") {
+            chosen = Some(i);
+            break;
+        }
+    }
+    let idx = chosen.ok_or("压缩包内未找到 mihomo 可执行文件")?;
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| format!("读取内核条目失败: {e}"))?;
+    let mut bytes = Vec::new();
+    std::io::copy(&mut entry, &mut bytes)
+        .map_err(|e| format!("解压 mihomo 可执行文件失败: {e}"))?;
+    let primary = managed_core_path(core_dir.parent().unwrap_or(core_dir));
+    let alt = core_dir.join(format!("mihomo-{}.exe", chrono_lite_now()));
+    if write_new_file(&primary, &bytes).is_ok() {
+        Ok(primary)
+    } else {
+        write_new_file(&alt, &bytes)?;
+        Ok(alt)
+    }
+}
+
+fn write_new_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = dest.with_extension("part");
+    let _ = fs::remove_file(&tmp);
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("创建内核文件失败: {e}"))?;
+        f.write_all(bytes).map_err(|e| format!("写入内核文件失败: {e}"))?;
+        f.sync_all().ok();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|e| format!("替换旧内核失败（内核可能正在运行）: {e}"))?;
+    }
+    fs::rename(&tmp, dest).map_err(|e| format!("移动内核到目标路径失败: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pick_mihomo_zip_asset_prefers_compatible_amd64() {
+        let names: Vec<String> = vec![
+            "mihomo-linux-amd64-v1.19.0.zip",
+            "mihomo-windows-amd64-v1.19.0.zip",
+            "mihomo-windows-amd64-compatible-v1.19.0.zip",
+            "mihomo-windows-arm64-v1.19.0.zip",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            pick_mihomo_zip_asset_name(&names, "windows", "amd64").as_deref(),
+            Some("mihomo-windows-amd64-compatible-v1.19.0.zip")
+        );
+        let no_compat: Vec<String> = vec!["mihomo-windows-amd64-v1.19.0.zip".to_string()];
+        assert_eq!(
+            pick_mihomo_zip_asset_name(&no_compat, "windows", "amd64").as_deref(),
+            Some("mihomo-windows-amd64-v1.19.0.zip")
+        );
+        assert_eq!(pick_mihomo_zip_asset_name(&names, "windows", "arm64").as_deref(), Some("mihomo-windows-arm64-v1.19.0.zip"));
+    }
+
+    #[test]
+    fn extract_core_from_zip_writes_mihomo_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("mihomo");
+        let core_dir = cfg_dir.join("core");
+        fs::create_dir_all(&core_dir).unwrap();
+        let zip_path = dir.path().join("pkg.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("readme.txt", opts).unwrap();
+            zw.write_all(b"not exe").unwrap();
+            zw.start_file("mihomo-windows-amd64.exe", opts).unwrap();
+            zw.write_all(b"MZ-fake-mihomo").unwrap();
+            zw.finish().unwrap();
+        }
+        let out = extract_core_from_zip(&zip_path, &core_dir).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"MZ-fake-mihomo");
+    }
 
     #[test]
     fn precheck_error_includes_failed_remote_include_context() {
