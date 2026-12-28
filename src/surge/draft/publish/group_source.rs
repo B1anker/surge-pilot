@@ -1,7 +1,6 @@
 use super::*;
 use crate::surge::backups::create_backup_from_dir;
 use crate::surge::group_source::{GroupSourceTarget, replaced_group_source};
-use std::os::unix::fs::DirBuilderExt;
 
 impl SurgeWorkspace {
     /// Switches a `select` policy group's subscription source (`policy-path` or `include-all-proxies`)
@@ -31,11 +30,7 @@ impl SurgeWorkspace {
             target,
         )?;
         let root = d.path.parent().ok_or("缺少备份目录")?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)
-            .map_err(io_err)?;
+        crate::platform::create_private_dir(root, true).map_err(io_err)?;
         let lock = fs::File::options()
             .create(true)
             .truncate(false)
