@@ -480,9 +480,9 @@ impl SurgePilotApp {
         };
 
         let modal = card(p)
-            .w(px(580.))
+            .w(px(660.))
             .max_w_full()
-            .max_h(px(800.))
+            .max_h(px(900.))
             .p_5()
             .flex()
             .flex_col()
@@ -530,118 +530,159 @@ impl SurgePilotApp {
                     ),
             )
             .child(
+                h_flex()
+                    .id("mihomo-core-autostart-toggle")
+                    .test_support()
+                    .w_full()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if panel.autostart_enabled {
+                        p.accent.opacity(0.45)
+                    } else {
+                        p.border_strong
+                    })
+                    .bg(if panel.autostart_enabled {
+                        p.accent_soft
+                    } else {
+                        p.surface_subtle
+                    })
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .when(!panel.busy, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.border_color(p.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_mihomo_autostart(cx);
+                            }))
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child("开机自启 mihomo（含 TUN，最高权限免 UAC）"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.fg_muted)
+                                    .whitespace_normal()
+                                    .child("按本机内核与配置路径注册任务计划；登录后自动后台运行，不打开本应用也不受影响。"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(if panel.autostart_enabled {
+                                p.accent
+                            } else {
+                                p.surface
+                            })
+                            .border_1()
+                            .border_color(if panel.autostart_enabled {
+                                p.accent
+                            } else {
+                                p.border_strong
+                            })
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(if panel.autostart_enabled {
+                                p.accent_fg
+                            } else {
+                                p.fg_secondary
+                            })
+                            .child(if panel.autostart_enabled { "已开启" } else { "未开启" }),
+                    ),
+            )
+            .child(
                 div()
                     .id("mihomo-core-modal-body")
                     .test_support()
                     .w_full()
-                    .max_h(px(600.))
+                    .max_h(px(520.))
                     .overflow_y_scrollbar()
                     .child(
                         v_flex()
+                            .w_full()
                             .gap_3()
                             .child(field(
                                 "mihomo 内核可执行文件路径",
                                 if let Some(found) = &core_found {
                                     format!("已探测到：{}", found.display())
                                 } else {
-                                    "未自动探测到 mihomo.exe：点击下方「下载内核」可自动获取官方版本，或执行 winget install --id MetaCubeX.Mihomo".to_string()
+                                    "未自动探测到 mihomo.exe：可点下方「下载内核」获取官方版本，或执行 winget install --id MetaCubeX.Mihomo".to_string()
                                 },
                                 &panel.core_input,
                             ))
-                            .child(field(
-                                "External Controller API 地址",
-                                "需与 config.yaml 中的 external-controller 端口一致（默认 127.0.0.1:9090）".to_string(),
-                                &panel.api_input,
-                            ))
-                            .child(field(
-                                "API 密钥（secret）",
-                                "独立托管时默认 secret 为空；若导入已有 YAML 含 secret 会自动沿用".to_string(),
-                                &panel.secret_input,
-                            ))
-                            .child(field(
-                                "配置目录（config_dir）",
-                                "本地策略文件 providers/ 与规则缓存 rulesets/ 都写在此目录下".to_string(),
-                                &panel.dir_input,
-                            ))
-                            .child(field(
-                                "配置文件名",
-                                format!("当前生效目标：{}", current_cfg.display()),
-                                &panel.file_input,
-                            ))
                             .child(
                                 h_flex()
-                                    .id("mihomo-core-autostart-toggle")
-                                    .test_support()
                                     .w_full()
-                                    .px_3()
-                                    .py_2p5()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(if panel.autostart_enabled {
-                                        p.accent.opacity(0.45)
-                                    } else {
-                                        p.border_strong
-                                    })
-                                    .bg(if panel.autostart_enabled {
-                                        p.accent_soft
-                                    } else {
-                                        p.surface_subtle
-                                    })
-                                    .justify_between()
-                                    .items_center()
+                                    .items_start()
                                     .gap_3()
-                                    .when(!panel.busy, |el| {
-                                        el.cursor_pointer()
-                                            .hover(move |s| s.border_color(p.accent))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_mihomo_autostart(cx);
-                                            }))
-                                    })
                                     .child(
-                                        v_flex()
-                                            .gap_1()
+                                        div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.fg)
-                                                    .child("开机自启 mihomo（含 TUN，最高权限免 UAC）"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.fg_muted)
-                                                    .whitespace_normal()
-                                                    .child("通过 Windows 任务计划按本机当前内核与配置路径动态注册；登录后自动后台运行，不启动 Surge Pilot 也不受影响。"),
-                                            ),
+                                            .child(field(
+                                                "External Controller API 地址",
+                                                "默认 127.0.0.1:9090，需与配置一致".to_string(),
+                                                &panel.api_input,
+                                            )),
                                     )
                                     .child(
-                                        h_flex()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(if panel.autostart_enabled {
-                                                p.accent
-                                            } else {
-                                                p.surface
-                                            })
-                                            .border_1()
-                                            .border_color(if panel.autostart_enabled {
-                                                p.accent
-                                            } else {
-                                                p.border_strong
-                                            })
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(if panel.autostart_enabled {
-                                                p.accent_fg
-                                            } else {
-                                                p.fg_secondary
-                                            })
-                                            .child(if panel.autostart_enabled { "已开启" } else { "未开启" }),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(field(
+                                                "API 密钥（secret）",
+                                                "独立托管默认留空，导入 YAML 自动沿用".to_string(),
+                                                &panel.secret_input,
+                                            )),
                                     ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(field(
+                                                "配置目录（config_dir）",
+                                                "策略与规则缓存写入此目录".to_string(),
+                                                &panel.dir_input,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(200.))
+                                            .flex_shrink_0()
+                                            .child(field(
+                                                "配置文件名",
+                                                "当前文件名".to_string(),
+                                                &panel.file_input,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(p.fg_muted)
+                                    .whitespace_normal()
+                                    .child(format!("当前生效目标：{}", current_cfg.display())),
                             ),
                     ),
             )
@@ -684,6 +725,7 @@ impl SurgePilotApp {
             .child(
                 v_flex()
                     .w_full()
+                    .pt_1()
                     .gap_2()
                     .child(
                         h_flex()
@@ -691,26 +733,36 @@ impl SurgePilotApp {
                             .justify_between()
                             .items_center()
                             .gap_2()
-                            .child(secondary_btn(
-                                "mihomo-core-test",
-                                "保存并测试连接",
-                                Self::test_mihomo_core_connection,
-                            ))
-                            .child(secondary_btn(
-                                "mihomo-core-save",
-                                "仅保存设置",
-                                Self::save_mihomo_core_settings_only,
-                            ))
-                            .child(secondary_btn(
-                                "mihomo-core-open-dir",
-                                "打开目录",
-                                Self::open_mihomo_config_folder,
-                            ))
-                            .child(secondary_btn(
-                                "mihomo-core-download",
-                                "下载内核",
-                                Self::download_mihomo_core_now,
-                            )),
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(secondary_btn(
+                                        "mihomo-core-test",
+                                        "保存并测试连接",
+                                        Self::test_mihomo_core_connection,
+                                    ))
+                                    .child(secondary_btn(
+                                        "mihomo-core-save",
+                                        "仅保存设置",
+                                        Self::save_mihomo_core_settings_only,
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(secondary_btn(
+                                        "mihomo-core-download",
+                                        "下载内核",
+                                        Self::download_mihomo_core_now,
+                                    ))
+                                    .child(secondary_btn(
+                                        "mihomo-core-open-dir",
+                                        "打开目录",
+                                        Self::open_mihomo_config_folder,
+                                    )),
+                            ),
                     )
                     .child(
                         h_flex()
