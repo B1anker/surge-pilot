@@ -2026,13 +2026,16 @@ impl SurgePilotApp {
             .child(
                 v_flex()
                     .w_full()
-                    // Native traffic-light drag strip
+                    // Native traffic-light drag strip (macOS only; Windows has a native title bar
+                    // and HTCAPTION hit-testing prevents clicks on client content inside the area).
                     .child(
                         div()
                             .w_full()
                             .h(px(40.))
                             .flex_shrink_0()
-                            .window_control_area(WindowControlArea::Drag),
+                            .when(cfg!(target_os = "macos"), |el| {
+                                el.window_control_area(WindowControlArea::Drag)
+                            }),
                     )
                     // Brand header + Active Profile chip + Navigation
                     .child(
@@ -2045,7 +2048,9 @@ impl SurgePilotApp {
                                     .px_1()
                                     .items_center()
                                     .gap_2p5()
-                                    .window_control_area(WindowControlArea::Drag)
+                                    .when(cfg!(target_os = "macos"), |el| {
+                                        el.window_control_area(WindowControlArea::Drag)
+                                    })
                                     .child(
                                         img(self.app_icon.clone())
                                             .w(px(28.))
@@ -2660,7 +2665,11 @@ impl SurgePilotApp {
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
-            .window_control_area(WindowControlArea::Drag)
+            // On Windows an OS title bar is drawn, so keep the toolbar in the client area
+            // (HTCLIENT) — marking it Drag makes WM_NCHITTEST return HTCAPTION and breaks clicks.
+            .when(cfg!(target_os = "macos"), |el| {
+                el.window_control_area(WindowControlArea::Drag)
+            })
             // Left Breadcrumb
             .child(
                 h_flex()
