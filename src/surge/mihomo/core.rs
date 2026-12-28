@@ -388,8 +388,103 @@ fn chrono_lite_now() -> String {
         .unwrap_or_default()
 }
 
-/// Stops ONLY a mihomo core previously launched by Surge Pilot (tracked child handle or
-/// our PID file with an image-name check). Never touches FlClash or unrelated processes.
+fn normalized_dir_key(path: &Path) -> String {
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut s = abs.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    if cfg!(target_os = "windows") {
+        s = s.to_ascii_lowercase();
+    }
+    s
+}
+
+/// True when `cmd` launches mihomo against our exact `config_dir` (`-d "<dir>"` or path mention).
+fn command_uses_config_dir(cmd: &str, config_dir: &Path) -> bool {
+    let key = normalized_dir_key(config_dir);
+    if key.len() < 5 || cmd.trim().is_empty() {
+        return false;
+    }
+    let (norm_cmd, norm_key) = if cfg!(target_os = "windows") {
+        (cmd.replace('/', "\\").to_ascii_lowercase(), key)
+    } else {
+        (
+            cmd.replace('\\', "/"),
+            key.replace('\\', "/").trim_end_matches('/').to_string(),
+        )
+    };
+    norm_cmd.contains(&norm_key)
+}
+
+fn is_mihomo_name(name_or_cmd: &str) -> bool {
+    let lower = name_or_cmd.to_ascii_lowercase();
+    lower.contains("mihomo") && !lower.contains("flclash")
+}
+
+/// Returns PIDs of mihomo processes belonging to this Surge Pilot instance only:
+/// our live child handle, our PID file, or mihomo processes launched against `config_dir`.
+/// Never returns FlClash / Clash Verge cores.
+fn independent_core_pids(config_dir: &Path) -> Vec<u32> {
+    let mut pids: Vec<u32> = Vec::new();
+    {
+        let mut slot = child_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = slot.as_mut() {
+            if let Ok(None) = child.try_wait() {
+                pids.push(child.id());
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(pid_file_for(config_dir)) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid != std::process::id() && !pids.contains(&pid) && pid_is_mihomo(pid) {
+                pids.push(pid);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+            Get-CimInstance Win32_Process -Filter \"Name like '%mihomo%'\" -ErrorAction SilentlyContinue | \
+            ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }";
+        if let Ok(out) = quiet_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let Some((pid_s, cmd)) = line.trim_end_matches('\r').split_once('\t') else {
+                    continue;
+                };
+                let Ok(pid) = pid_s.trim().parse::<u32>() else {
+                    continue;
+                };
+                if pid == std::process::id() || pids.contains(&pid) || !is_mihomo_name(cmd) {
+                    continue;
+                }
+                if command_uses_config_dir(cmd, config_dir) && pid_is_mihomo(pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+
+    pids
+}
+
+/// Fast local check whether an independent mihomo for `config_dir` is currently running.
+pub fn independent_core_running(config_dir: &Path) -> bool {
+    !independent_core_pids(config_dir).is_empty()
+}
+
+/// Stops ONLY a mihomo core belonging to Surge Pilot (tracked child, our PID file, or mihomo
+/// launched against `config_dir`, with an image-name check). Never touches FlClash cores.
 pub fn stop_independent_core(config_dir: &Path) -> Result<String, String> {
     let mut stopped_any = false;
     {
@@ -403,21 +498,17 @@ pub fn stop_independent_core(config_dir: &Path) -> Result<String, String> {
         }
     }
 
-    let pid_file = pid_file_for(config_dir);
-    if let Ok(raw) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = raw.trim().parse::<u32>() {
-            if pid_is_mihomo(pid) {
-                let _ = stop_pid(pid);
-                stopped_any = true;
-            }
+    for pid in independent_core_pids(config_dir) {
+        if pid_is_mihomo(pid) && stop_pid(pid).is_ok() {
+            stopped_any = true;
         }
-        fs::remove_file(&pid_file).ok();
     }
+    fs::remove_file(pid_file_for(config_dir)).ok();
 
     if stopped_any {
         Ok("已停止 Surge Pilot 托管的独立 mihomo 内核".to_string())
     } else {
-        Ok("当前没有由 Surge Pilot 启动的独立 mihomo 进程在运行".to_string())
+        Ok("当前没有正在运行的托管内核".to_string())
     }
 }
 
@@ -763,6 +854,22 @@ mod tests {
             Some("mihomo-windows-amd64-v1.19.0.zip")
         );
         assert_eq!(pick_mihomo_zip_asset_name(&names, "windows", "arm64").as_deref(), Some("mihomo-windows-arm64-v1.19.0.zip"));
+    }
+
+    #[test]
+    fn command_uses_config_dir_matches_only_own_dir_and_rejects_flclash() {
+        let dir = PathBuf::from("C:\\Users\\test\\AppData\\Roaming\\Surge Pilot\\mihomo");
+        let key = normalized_dir_key(&dir);
+        if key.len() < 5 {
+            return;
+        }
+        let own_cmd = format!("\"C:\\mihomo\\mihomo.exe\" -d \"{key}\" -f \"{key}\\config.yaml\"");
+        assert!(command_uses_config_dir(&own_cmd, &dir));
+        assert!(!is_mihomo_name("C:\\FlClash\\mihomo-windows-amd64.exe"));
+        assert!(is_mihomo_name("C:\\mihomo\\mihomo-windows-amd64.exe"));
+        let other_cmd = "\"C:\\FlClash\\mihomo.exe\" -d \"C:\\other\\core\" -f \"C:\\other\\core\\config.yaml\"";
+        assert!(!command_uses_config_dir(other_cmd, &dir));
+        assert!(!command_uses_config_dir("", &dir));
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub(super) struct MihomoCorePanel {
     pub open: bool,
     pub busy: bool,
     pub autostart_enabled: bool,
+    pub core_running: bool,
+    pub core_status_known: bool,
     pub core_input: Entity<InputState>,
     pub api_input: Entity<InputState>,
     pub secret_input: Entity<InputState>,
@@ -22,6 +24,8 @@ impl MihomoCorePanel {
             open: false,
             busy: false,
             autostart_enabled: autostart::is_tun_autostart_enabled(),
+            core_running: false,
+            core_status_known: false,
             core_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("留空自动查找 mihomo.exe（PATH / winget）")
             }),
@@ -71,12 +75,27 @@ impl SurgePilotApp {
         self.mihomo_core_panel.open = true;
         self.mihomo_core_panel.busy = false;
         self.mihomo_core_panel.autostart_enabled = autostart::is_tun_autostart_enabled();
+        self.mihomo_core_panel.core_running = false;
+        self.mihomo_core_panel.core_status_known = false;
         self.mihomo_core_panel.note = None;
         self.mihomo_core_panel.error = None;
         self.import_panel.open = false;
         self.export_panel.open = false;
         self.app_update_panel.open = false;
         cx.notify();
+
+        let config_dir = s.config_dir_path();
+        let bg = cx.background_executor().clone();
+        let task = bg.spawn(async move { core::independent_core_running(&config_dir) });
+        cx.spawn(async move |this, cx| {
+            let running = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.mihomo_core_panel.core_running = running;
+                app.mihomo_core_panel.core_status_known = true;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_mihomo_core_modal(&mut self, cx: &mut Context<Self>) {
@@ -166,6 +185,8 @@ impl SurgePilotApp {
                 app.mihomo_core_panel.busy = false;
                 match res {
                     Ok(ver) => {
+                        app.mihomo_core_panel.core_running = true;
+                        app.mihomo_core_panel.core_status_known = true;
                         app.mihomo_core_panel.note = Some(format!(
                             "连接成功（{api_url}）：mihomo 版本 {ver}"
                         ));
@@ -174,7 +195,7 @@ impl SurgePilotApp {
                     }
                     Err(e) => {
                         app.mihomo_core_panel.error = Some(format!(
-                            "连接 {api_url} 失败：{e}\n如尚未启动独立内核，可点击下方「启动 / 重启独立内核」。"
+                            "连接 {api_url} 失败：{e}\n如尚未启动独立内核，可打开上方「内核运行」开关。"
                         ));
                         app.mihomo_core_panel.note = None;
                     }
@@ -212,6 +233,8 @@ impl SurgePilotApp {
                 app.mihomo_core_panel.busy = false;
                 match res {
                     Ok(msg) => {
+                        app.mihomo_core_panel.core_running = true;
+                        app.mihomo_core_panel.core_status_known = true;
                         app.mihomo_core_panel.note = Some(format!("{msg} · API {}", mihomo::load_settings().api_url));
                         app.mihomo_core_panel.error = None;
                         app.refresh_workspace_after_mihomo_action();
@@ -246,6 +269,8 @@ impl SurgePilotApp {
                 app.mihomo_core_panel.busy = false;
                 match res {
                     Ok(msg) => {
+                        app.mihomo_core_panel.core_running = false;
+                        app.mihomo_core_panel.core_status_known = true;
                         app.mihomo_core_panel.note = Some(msg);
                         app.set_status("已发送停止指令（仅针对 Surge Pilot 托管的独立内核）", false, cx);
                     }
@@ -549,75 +574,171 @@ impl SurgePilotApp {
                     ),
             )
             .child(
-                h_flex()
-                    .id("mihomo-core-autostart-toggle")
-                    .test_support()
+                v_flex()
                     .w_full()
-                    .px_3p5()
-                    .py_2p5()
                     .rounded_lg()
                     .border_1()
-                    .border_color(if panel.autostart_enabled {
-                        p.accent.opacity(0.45)
-                    } else {
-                        p.border_strong
-                    })
-                    .bg(if panel.autostart_enabled {
-                        p.accent_soft
-                    } else {
-                        p.surface_subtle
-                    })
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .when(!panel.busy, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.border_color(p.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_mihomo_autostart(cx);
-                            }))
-                    })
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.fg)
-                                    .child("开机自启 mihomo（含 TUN，最高权限免 UAC）"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.fg_muted)
-                                    .whitespace_normal()
-                                    .child("按本机内核与配置路径注册任务计划；登录后自动后台运行，不打开本应用也不受影响。"),
-                            ),
-                    )
+                    .border_color(p.border_strong)
+                    .bg(p.surface_subtle)
                     .child(
                         h_flex()
-                            .flex_shrink_0()
+                            .w_full()
+                            .px_3p5()
+                            .py_2p5()
+                            .justify_between()
                             .items_center()
-                            .gap_2()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.fg)
+                                                    .child("内核运行"),
+                                            )
+                                            .child(if !panel.core_status_known {
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(p.surface_hover)
+                                                    .text_xs()
+                                                    .text_color(p.fg_muted)
+                                                    .child("检测中…")
+                                            } else if panel.core_running {
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(p.success.opacity(0.12))
+                                                    .text_xs()
+                                                    .text_color(p.success)
+                                                    .child("运行中")
+                                            } else {
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(p.surface_hover)
+                                                    .text_xs()
+                                                    .text_color(p.fg_muted)
+                                                    .child("未运行")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.fg_muted)
+                                            .child("立即启停独立内核；改过上方参数后点「重启」生效"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(
+                                        panel.core_status_known && panel.core_running && !panel.busy,
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .id("mihomo-core-restart")
+                                                    .test_support()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(p.border_strong)
+                                                    .bg(p.surface)
+                                                    .text_xs()
+                                                    .text_color(p.fg_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_or_restart_mihomo_core(cx);
+                                                    }))
+                                                    .child("重启"),
+                                            )
+                                        },
+                                    )
+                                    .when(panel.busy, |el| {
+                                        el.child(spinning_icon("mihomo-core-spin", px(12.), p.fg_muted))
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .id("mihomo-core-run-toggle")
+                                            .test_support()
+                                            .px_1()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .when(panel.core_status_known && !panel.busy, |el| {
+                                                el.cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.mihomo_core_panel.core_running {
+                                                            this.stop_mihomo_core(cx);
+                                                        } else {
+                                                            this.start_or_restart_mihomo_core(cx);
+                                                        }
+                                                    }))
+                                            })
+                                            .child(
+                                                Switch::new("mihomo-core-running-switch")
+                                                    .checked(panel.core_status_known && panel.core_running)
+                                                    .color(p.accent)
+                                                    .accessibility_label("内核运行"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(p.border_strong.opacity(0.4)))
+                    .child(
+                        h_flex()
+                            .id("mihomo-core-autostart-toggle")
+                            .test_support()
+                            .w_full()
+                            .px_3p5()
+                            .py_2p5()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .when(!panel.busy, |el| {
+                                el.cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_mihomo_autostart(cx);
+                                    }))
+                            })
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.fg)
+                                            .child("开机自启（含 TUN）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.fg_muted)
+                                            .child("登录后自动后台运行，不打开本应用也会启动"),
+                                    ),
+                            )
                             .child(
                                 Switch::new("mihomo-core-autostart-switch")
                                     .checked(panel.autostart_enabled)
                                     .color(p.accent)
                                     .accessibility_label("开机自启 mihomo"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if panel.autostart_enabled {
-                                        p.accent
-                                    } else {
-                                        p.fg_secondary
-                                    })
-                                    .child(if panel.autostart_enabled { "已开启" } else { "未开启" }),
                             ),
                     ),
             )
@@ -764,42 +885,11 @@ impl SurgePilotApp {
                         "保存并测试连接",
                         Self::test_mihomo_core_connection,
                     ))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(secondary_btn(
-                                "mihomo-core-stop",
-                                "停止托管内核",
-                                Self::stop_mihomo_core,
-                            ))
-                            .child(
-                                h_flex()
-                                    .id("mihomo-core-start")
-                                    .test_support()
-                                    .px_3p5()
-                                    .py_1p5()
-                                    .rounded_lg()
-                                    .bg(if panel.busy { p.surface_subtle.into() } else { p.primary_bg() })
-                                    .text_color(if panel.busy { p.fg_muted } else { p.accent_fg })
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .when(!panel.busy, |el| {
-                                        el.shadow(p.accent_shadows())
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(p.primary_bg_hover()))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.start_or_restart_mihomo_core(cx);
-                                            }))
-                                    })
-                                    .when(panel.busy, |el| {
-                                        el.child(spinning_icon("mihomo-core-spin", px(12.), p.fg_muted))
-                                    })
-                                    .child("启动 / 重启独立内核"),
-                            ),
-                    ),
+                    .child(secondary_btn(
+                        "mihomo-core-close-btn",
+                        "关闭",
+                        |this, cx| this.close_mihomo_core_modal(cx),
+                    )),
             );
 
         Some(
