@@ -2,6 +2,7 @@ mod backups;
 mod dns;
 mod export;
 mod group_source;
+mod mihomo_core;
 mod routes;
 pub mod style;
 mod subscriptions;
@@ -188,6 +189,7 @@ pub struct SurgePilotApp {
     backups_panel: backups::Panel,
     export_panel: export::Panel,
     import_panel: export::ImportPanel,
+    mihomo_core_panel: mihomo_core::MihomoCorePanel,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -528,6 +530,7 @@ impl SurgePilotApp {
             backups_panel,
             export_panel: export::Panel::new(),
             import_panel: export::ImportPanel::new(),
+            mihomo_core_panel: mihomo_core::MihomoCorePanel::new(window, cx),
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -3051,6 +3054,34 @@ impl SurgePilotApp {
                                 )
                                 .child("导入配置"),
                         )
+                        .when(crate::surge::is_mihomo_backend(), |el| {
+                            el.child(
+                                h_flex()
+                                    .id("tb-mihomo-core-btn")
+                                    .test_support()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .bg(p.surface)
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(p.fg_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_mihomo_core_modal(window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Inspector)
+                                            .size(px(12.))
+                                            .text_color(p.fg_muted),
+                                    )
+                                    .child("mihomo 内核"),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .id("tb-final-export")
@@ -3660,6 +3691,7 @@ impl Render for SurgePilotApp {
         let readonly_banner = self.render_readonly_banner(p);
         let export_modal = self.render_export_modal(p, cx);
         let import_modal = self.render_import_modal(p, cx);
+        let mihomo_core_modal = self.render_mihomo_core_modal(p, cx);
         let group_source_modal = self.render_group_source_modal(p, cx);
 
         h_flex()
@@ -3729,6 +3761,10 @@ impl Render for SurgePilotApp {
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.group_source_modal.is_some() {
                     this.close_group_source_modal(cx);
+                    return;
+                }
+                if this.mihomo_core_panel.open {
+                    this.close_mihomo_core_modal(cx);
                     return;
                 }
                 if this.import_panel.open {
@@ -3818,6 +3854,7 @@ impl Render for SurgePilotApp {
             )
             .children(export_modal)
             .children(import_modal)
+            .children(mihomo_core_modal)
             .children(group_source_modal)
     }
 }

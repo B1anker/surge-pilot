@@ -8,13 +8,18 @@ use crate::surge::backups::{
 };
 use crate::surge::split_surge_csv;
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REMOTE_INCLUDE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REMOTE_INCLUDES_PER_RUN: usize = 16;
+
+type FetchRemote<'a> = &'a dyn Fn(&str) -> Result<String, String>;
 
 #[derive(Clone, Debug)]
 pub struct MihomoImportPlan {
@@ -27,6 +32,9 @@ pub struct MihomoImportPlan {
     /// (relative path under config_dir, content) for local provider YAML files to write.
     pub provider_files: Vec<(String, String)>,
     pub policy_group_selections: BTreeMap<String, String>,
+    /// Other `.conf` profiles bundled in the zip that the user can switch to.
+    pub available_profiles: Vec<String>,
+    pub source_path: PathBuf,
     pub stats_lines: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -35,6 +43,8 @@ pub struct MihomoImportPlan {
 pub struct MihomoImportSummary {
     pub safety_backup_name: String,
     pub reloaded: bool,
+    pub prechecked: bool,
+    pub core_auto_started: bool,
     pub applied_selections: usize,
     pub warnings: Vec<String>,
 }
@@ -69,7 +79,54 @@ pub fn inspect_mihomo_import(path: &Path) -> Result<MihomoImportPlan, String> {
     let target_path = super::config_file_path();
     let config_dir = super::config_dir();
     let existing_yaml = fs::read_to_string(&target_path).ok();
-    inspect_mihomo_import_for(path, &target_path, &config_dir, existing_yaml.as_deref())
+    let fetch = real_cached_fetcher();
+    inspect_mihomo_import_inner(
+        path,
+        &target_path,
+        &config_dir,
+        existing_yaml.as_deref(),
+        None,
+        &fetch,
+    )
+}
+
+/// Re-inspects an import source with a chosen main `.conf` profile from the bundle.
+pub fn inspect_mihomo_import_profile(
+    path: &Path,
+    profile_key: &str,
+) -> Result<MihomoImportPlan, String> {
+    let target_path = super::config_file_path();
+    let config_dir = super::config_dir();
+    let existing_yaml = fs::read_to_string(&target_path).ok();
+    let fetch = real_cached_fetcher();
+    inspect_mihomo_import_inner(
+        path,
+        &target_path,
+        &config_dir,
+        existing_yaml.as_deref(),
+        Some(profile_key),
+        &fetch,
+    )
+}
+
+fn offline_fetch(url: &str) -> Result<String, String> {
+    Err(format!("离线预览未联网拉取 {}", redact_url_label(url)))
+}
+
+fn real_cached_fetcher() -> impl Fn(&str) -> Result<String, String> {
+    let cache: RefCell<HashMap<String, Result<String, String>>> = RefCell::new(HashMap::new());
+    move |url: &str| -> Result<String, String> {
+        if let Some(hit) = cache.borrow().get(url) {
+            return hit.clone();
+        }
+        let res = super::http::fetch_remote_text(
+            url,
+            Duration::from_secs(25),
+            MAX_REMOTE_INCLUDE_BYTES,
+        );
+        cache.borrow_mut().insert(url.to_string(), res.clone());
+        res
+    }
 }
 
 pub(crate) fn inspect_mihomo_import_for(
@@ -77,6 +134,24 @@ pub(crate) fn inspect_mihomo_import_for(
     target_path: &Path,
     config_dir: &Path,
     existing_yaml: Option<&str>,
+) -> Result<MihomoImportPlan, String> {
+    inspect_mihomo_import_inner(
+        path,
+        target_path,
+        config_dir,
+        existing_yaml,
+        None,
+        &offline_fetch,
+    )
+}
+
+fn inspect_mihomo_import_inner(
+    path: &Path,
+    target_path: &Path,
+    config_dir: &Path,
+    existing_yaml: Option<&str>,
+    selected_profile: Option<&str>,
+    fetch_remote: FetchRemote,
 ) -> Result<MihomoImportPlan, String> {
     let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
     let ext = path
@@ -96,13 +171,15 @@ pub(crate) fn inspect_mihomo_import_for(
         head.contains("[General]") || head.contains("[Proxy Group]") || head.contains("[Rule]")
     };
 
-    if is_zip {
+    let mut plan = if is_zip {
         inspect_zip(
             path,
             &source_name,
             target_path,
             config_dir,
             existing_yaml,
+            selected_profile,
+            fetch_remote,
         )
     } else if ext == "conf" || looks_surge {
         let text = String::from_utf8(bytes).map_err(|_| "Surge 配置不是有效的 UTF-8 文本".to_string())?;
@@ -114,13 +191,16 @@ pub(crate) fn inspect_mihomo_import_for(
             target_path,
             config_dir,
             existing_yaml,
+            fetch_remote,
         )
     } else if ext == "yaml" || ext == "yml" || bytes.contains(&b'\n') {
         let text = String::from_utf8(bytes).map_err(|_| "YAML 文件不是有效的 UTF-8 文本".to_string())?;
         inspect_mihomo_yaml(&text, source_name, target_path, config_dir)
     } else {
         Err("不支持的文件格式：请选择 Surge Pilot 导出的 .zip、Surge .conf 或 mihomo .yaml 配置".into())
-    }
+    }?;
+    plan.source_path = path.to_path_buf();
+    Ok(plan)
 }
 
 fn inspect_zip(
@@ -129,6 +209,8 @@ fn inspect_zip(
     target_path: &Path,
     config_dir: &Path,
     existing_yaml: Option<&str>,
+    selected_profile: Option<&str>,
+    fetch_remote: FetchRemote,
 ) -> Result<MihomoImportPlan, String> {
     let file = fs::File::open(path).map_err(|e| format!("打开 zip 失败: {e}"))?;
     let (files, manifest_raw) = read_zip_profiles(file)?;
@@ -150,7 +232,7 @@ fn inspect_zip(
         );
     }
 
-    // Locate main profile: manifest active_profile -> category surge_main_profile -> heuristic.
+    // Locate main profile: explicit selection -> manifest active_profile -> category -> heuristic.
     let mut candidates: Vec<&String> = files
         .keys()
         .filter(|k| k.to_ascii_lowercase().ends_with(".conf"))
@@ -158,23 +240,31 @@ fn inspect_zip(
     candidates.sort();
 
     let mut chosen: Option<String> = None;
-    if let Some(m) = &manifest {
-        let active = m.active_profile.trim();
-        if !active.is_empty() {
-            chosen = candidates
-                .iter()
-                .find(|k| {
-                    k.as_str() == format!("{active}.conf")
-                        || k.strip_suffix(".conf") == Some(active)
-                })
-                .map(|s| (*s).clone());
+    if let Some(want) = selected_profile {
+        let want_clean = want.trim();
+        if let Some(found) = candidates.iter().find(|k| k.as_str() == want_clean) {
+            chosen = Some((*found).clone());
         }
-        if chosen.is_none() {
-            if let Some(entry) = m.files.iter().find(|f| f.category == "surge_main_profile") {
+    }
+    if chosen.is_none() {
+        if let Some(m) = &manifest {
+            let active = m.active_profile.trim();
+            if !active.is_empty() {
                 chosen = candidates
                     .iter()
-                    .find(|k| **k == &entry.file_name)
+                    .find(|k| {
+                        k.as_str() == format!("{active}.conf")
+                            || k.strip_suffix(".conf") == Some(active)
+                    })
                     .map(|s| (*s).clone());
+            }
+            if chosen.is_none() {
+                if let Some(entry) = m.files.iter().find(|f| f.category == "surge_main_profile") {
+                    chosen = candidates
+                        .iter()
+                        .find(|k| **k == &entry.file_name)
+                        .map(|s| (*s).clone());
+                }
             }
         }
     }
@@ -206,7 +296,7 @@ fn inspect_zip(
         .collect();
     if !other_profiles.is_empty() {
         warnings.push(format!(
-            "仅导入激活主配置「{profile_name}」，包内其他 {} 个配置文件未导入（{}）",
+            "仅导入当前选定的主配置「{profile_name}」，包内其他 {} 个配置文件未导入（{}）；如需使用可在下方切换主配置后重新预览",
             other_profiles.len(),
             other_profiles.join("、")
         ));
@@ -222,7 +312,12 @@ fn inspect_zip(
         target_path,
         config_dir,
         existing_yaml,
+        fetch_remote,
     )?;
+    plan.available_profiles = candidates
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     for w in warnings {
         if !plan.warnings.contains(&w) {
             plan.warnings.push(w);
@@ -292,6 +387,7 @@ fn inspect_surge_conf(
     target_path: &Path,
     config_dir: &Path,
     existing_yaml: Option<&str>,
+    fetch_remote: FetchRemote,
 ) -> Result<MihomoImportPlan, String> {
     let lookup = |name: &str| -> Option<String> {
         let dir = base_dir?;
@@ -312,6 +408,7 @@ fn inspect_surge_conf(
         target_path,
         config_dir,
         existing_yaml,
+        fetch_remote,
     )
 }
 
@@ -349,6 +446,8 @@ fn inspect_mihomo_yaml(
         yaml_text: text.to_string(),
         provider_files: Vec::new(),
         policy_group_selections: BTreeMap::new(),
+        available_profiles: Vec::new(),
+        source_path: PathBuf::new(),
         stats_lines: vec![
             format!("策略组 {} 个 · 规则 {rules_count} 条", groups.len()),
             format!("目标文件：{}", target_path.display()),
@@ -366,13 +465,23 @@ fn build_from_surge_text(
     target_path: &Path,
     config_dir: &Path,
     existing_yaml: Option<&str>,
+    fetch_remote: FetchRemote,
 ) -> Result<MihomoImportPlan, String> {
     if !text.contains('[') {
         return Err("Surge 配置缺少 [General]/[Rule] 等分节标记，无法识别".into());
     }
     let mut warnings = Vec::new();
     let mut visited = HashSet::new();
-    let expanded = expand_local_includes(text, lookup, &mut visited, &mut warnings, 0);
+    let mut remote_urls = HashSet::new();
+    let expanded = expand_includes(
+        text,
+        lookup,
+        fetch_remote,
+        &mut visited,
+        &mut remote_urls,
+        &mut warnings,
+        0,
+    );
 
     let mut provider_files: Vec<(String, String)> = Vec::new();
     let mut local_provider_idx = 0usize;
@@ -466,7 +575,7 @@ fn build_from_surge_text(
     }
     if !tun_enabled {
         warnings.push(
-            "已默认关闭 TUN 网卡（沿用 Surge 系统代理端口模式，避免无管理员/服务模式时 TUN 启动失败导致重载回滚）；若当前 mihomo 已开启 TUN 则会自动保留，也可稍后在 FlClash/mihomo 客户端手动开启".to_string(),
+            "已默认关闭 TUN 网卡（沿用系统代理端口模式，避免无管理员权限时 TUN 启动失败）；如需全局接管流量，可在生成配置的 tun.enable 中开启并重启内核".to_string(),
         );
     }
 
@@ -479,6 +588,8 @@ fn build_from_surge_text(
         yaml_text,
         provider_files,
         policy_group_selections: BTreeMap::new(),
+        available_profiles: Vec::new(),
+        source_path: PathBuf::new(),
         stats_lines,
         warnings,
     })
@@ -499,7 +610,15 @@ pub fn inspect_mihomo_import_for_preview(
 pub fn convert_bundle_to_output(src: &Path, dst: &Path) -> Result<(usize, Vec<String>), String> {
     let config_dir = dst.parent().unwrap_or_else(|| Path::new("."));
     let existing = fs::read_to_string(dst).ok();
-    let plan = inspect_mihomo_import_for(src, dst, config_dir, existing.as_deref())?;
+    let fetch = real_cached_fetcher();
+    let plan = inspect_mihomo_import_inner(
+        src,
+        dst,
+        config_dir,
+        existing.as_deref(),
+        None,
+        &fetch,
+    )?;
     for (rel, content) in &plan.provider_files {
         let p = config_dir.join(rel);
         if let Some(parent) = p.parent() {
@@ -517,18 +636,70 @@ pub fn convert_bundle_to_output(src: &Path, dst: &Path) -> Result<(usize, Vec<St
 }
 
 pub fn apply_mihomo_import(plan: &MihomoImportPlan) -> Result<MihomoImportSummary, String> {
-    let backups_root = managed_backups_dir();
-    let lock_dir = crate::platform::support_dir();
-    crate::platform::create_private_dir(&lock_dir, true).map_err(|e| format!("创建运行目录失败: {e}"))?;
-    let lock = fs::File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_dir.join(".lock"))
-        .map_err(|e| format!("无法打开配置锁文件: {e}"))?;
-    lock.try_lock().map_err(|_| "有其他配置正在写入，请稍后再试")?;
+    // Validate with `mihomo -t` BEFORE acquiring `.lock` and BEFORE touching any live file.
+    // Precheck spawns child processes and downloads caches, neither of which is allowed under `.lock`.
+    let core_bin = super::core::find_core_binary();
+    let mut prechecked = false;
+    if let Some(core) = &core_bin {
+        super::core::precheck_plan(plan, core)?;
+        prechecked = true;
+    }
 
-    apply_mihomo_import_locked(plan, &backups_root, true)
+    let backups_root = managed_backups_dir();
+    let mut summary = {
+        let lock_dir = crate::platform::support_dir();
+        crate::platform::create_private_dir(&lock_dir, true)
+            .map_err(|e| format!("创建运行目录失败: {e}"))?;
+        let lock = fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_dir.join(".lock"))
+            .map_err(|e| format!("无法打开配置锁文件: {e}"))?;
+        lock.try_lock().map_err(|_| "有其他配置正在写入，请稍后再试")?;
+        let res = apply_mihomo_import_locked(plan, &backups_root, true);
+        drop(lock);
+        res?
+    };
+    summary.prechecked = prechecked;
+
+    // If the External Controller wasn't reachable and Surge Pilot owns a local endpoint,
+    // bring up our own standalone mihomo core (still outside `.lock`).
+    if !summary.reloaded && core_bin.is_some() {
+        let settings = super::load_settings();
+        if is_local_controller_url(&settings.api_url) {
+            match super::core::start_independent_core(&plan.target_path) {
+                Ok(_) if super::is_api_reachable() => {
+                    summary.core_auto_started = true;
+                    summary.reloaded = true;
+                    summary
+                        .warnings
+                        .retain(|w| !w.contains("mihomo External Controller 当前不可达"));
+                    restore_group_selections(plan, &mut summary.applied_selections, &mut summary.warnings);
+                }
+                Ok(msg) => {
+                    summary.warnings.push(format!(
+                        "已启动独立 mihomo 进程，但 External Controller（{}）尚未连通：{msg}",
+                        settings.api_url
+                    ));
+                }
+                Err(e) => {
+                    summary.warnings.push(format!(
+                        "独立 mihomo 内核自动启动失败（配置已写入且通过预检）：{e}"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+fn is_local_controller_url(url: &str) -> bool {
+    match url::Url::parse(url.trim()) {
+        Ok(u) => matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -606,61 +777,64 @@ fn apply_mihomo_import_locked(
             }
         }
 
-        if !plan.policy_group_selections.is_empty() {
-            // HTTP proxy providers download asynchronously after reload; retry briefly so
-            // fresh provider nodes have time to appear in the policy groups.
-            let mut pending: Vec<(String, String)> = plan
-                .policy_group_selections
-                .iter()
-                .map(|(g, o)| (g.clone(), o.clone()))
-                .collect();
-            for attempt in 0..4 {
-                let mut still_pending = Vec::new();
-                for (group, option) in pending {
-                    match super::select_policy_group_option(&group, &option) {
-                        Ok(()) => applied_selections += 1,
-                        Err(e) => still_pending.push((group, option, e)),
-                    }
-                }
-                if still_pending.is_empty() {
-                    break;
-                }
-                if attempt < 3 {
-                    std::thread::sleep(std::time::Duration::from_millis(900));
-                }
-                pending = still_pending
-                    .into_iter()
-                    .map(|(g, o, _)| (g, o))
-                    .collect();
-                if attempt == 3 {
-                    for (group, option) in pending.drain(..) {
-                        warnings.push(format!(
-                            "策略组「{group}」未能恢复到原选择「{option}」（可能节点名已变化或订阅尚未拉取完成）"
-                        ));
-                    }
-                }
-            }
-        }
-    } else {
+        restore_group_selections(plan, &mut applied_selections, &mut warnings);
+    } else if try_reload {
         warnings.push(
             "mihomo External Controller 当前不可达：配置已写入磁盘但未热重载，启动 mihomo 后生效".to_string(),
         );
     }
 
-    if safety_backup_name.is_empty() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        safety_backup_name = format!("首次导入（无旧配置，时间戳 {stamp}）");
-    }
-
     Ok(MihomoImportSummary {
         safety_backup_name,
         reloaded,
+        prechecked: false,
+        core_auto_started: false,
         applied_selections,
         warnings,
     })
+}
+
+fn restore_group_selections(
+    plan: &MihomoImportPlan,
+    applied_selections: &mut usize,
+    warnings: &mut Vec<String>,
+) {
+    if plan.policy_group_selections.is_empty() {
+        return;
+    }
+    // HTTP proxy providers download asynchronously after reload; retry briefly so
+    // fresh provider nodes have time to appear in the policy groups.
+    let mut pending: Vec<(String, String)> = plan
+        .policy_group_selections
+        .iter()
+        .map(|(g, o)| (g.clone(), o.clone()))
+        .collect();
+    for attempt in 0..4 {
+        let mut still_pending = Vec::new();
+        for (group, option) in pending {
+            match super::select_policy_group_option(&group, &option) {
+                Ok(()) => *applied_selections += 1,
+                Err(e) => still_pending.push((group, option, e)),
+            }
+        }
+        if still_pending.is_empty() {
+            break;
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        pending = still_pending
+            .into_iter()
+            .map(|(g, o, _)| (g, o))
+            .collect();
+        if attempt == 3 {
+            for (group, option) in pending.drain(..) {
+                warnings.push(format!(
+                    "策略组「{group}」未能恢复到原选择「{option}」（可能节点名已变化或订阅尚未拉取完成）"
+                ));
+            }
+        }
+    }
 }
 
 // --- Pure helpers ---
@@ -740,16 +914,18 @@ fn lookup_bundle_file(files: &HashMap<String, String>, name: &str) -> Option<Str
         .map(|(_, v)| v.clone())
 }
 
-fn expand_local_includes(
+fn expand_includes(
     text: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
+    fetch_remote: FetchRemote,
     visited: &mut HashSet<String>,
+    remote_urls: &mut HashSet<String>,
     warnings: &mut Vec<String>,
     depth: usize,
 ) -> String {
     if depth > 8 {
-        warnings.push("本地 #!include 嵌套超过 8 层，已截断".into());
-        return text.to_string();
+        warnings.push("#!include 嵌套超过 8 层，已截断".into());
+        return String::new();
     }
     let mut out = Vec::new();
     let mut section = String::new();
@@ -763,24 +939,99 @@ fn expand_local_includes(
         if let Some(rest) = trimmed.strip_prefix("#!include") {
             let target = rest.trim().trim_matches('"');
             if target.starts_with("http://") || target.starts_with("https://") {
-                if section == "[host]" {
-                    let host = target.split(['?', '&']).next().unwrap_or(target);
-                    warnings.push(format!("[Host] 中的远程订阅地址 ({host}) mihomo 无法作为域名 DNS 映射解析，已跳过"));
-                } else {
-                    out.push(trimmed.to_string());
+                match section.as_str() {
+                    // Remote [Proxy] include becomes a native http proxy-provider in convert.rs
+                    // so subscription updates keep working via mihomo's own updater.
+                    "[proxy]" => out.push(trimmed.to_string()),
+                    "[proxy group]" | "[rule]" | "[host]" => {
+                        let label = redact_url_label(target);
+                        if !remote_urls.contains(target) && remote_urls.len() >= MAX_REMOTE_INCLUDES_PER_RUN {
+                            warnings.push(format!(
+                                "远程 #!include 数量超过 {MAX_REMOTE_INCLUDES_PER_RUN} 个上限，已跳过额外引用（{label}）"
+                            ));
+                            continue;
+                        }
+                        let first_fetch = remote_urls.insert(target.to_string());
+                        match fetch_remote(target) {
+                            Ok(body) => {
+                                let body_lines = extract_remote_section_lines(&body, &section);
+                                if body_lines.is_empty() {
+                                    warnings.push(format!(
+                                        "远程 #!include（{label}）下载成功但未解析出对应分节（{section}）的有效行，已跳过"
+                                    ));
+                                    continue;
+                                }
+                                let count = body_lines
+                                    .iter()
+                                    .filter(|l| {
+                                        let t = l.trim();
+                                        !t.is_empty() && !t.starts_with('#')
+                                    })
+                                    .count();
+                                let synthetic = format!(
+                                    "{}\n{}\n",
+                                    canonical_section_title(&section),
+                                    body_lines.join("\n")
+                                );
+                                let nested = expand_includes(
+                                    &synthetic,
+                                    lookup,
+                                    fetch_remote,
+                                    visited,
+                                    remote_urls,
+                                    warnings,
+                                    depth + 1,
+                                );
+                                for line in nested.lines() {
+                                    let t = line.trim();
+                                    if t.starts_with('[') && t.ends_with(']') {
+                                        continue;
+                                    }
+                                    out.push(line.to_string());
+                                }
+                                if first_fetch || count > 0 {
+                                    warnings.push(format!(
+                                        "已联网拉取并内联展开远程 #!include（{label} → {section}，{count} 行）；后续内核侧不再自动更新该部分，规则更新需重新导入"
+                                    ));
+                                }
+                                // Re-anchor section so parent lines following the include stay in place.
+                                if !section.is_empty() {
+                                    out.push(canonical_section_title(&section));
+                                }
+                            }
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "远程 #!include（{label}）无法展开：{e}；对应 {} 部分已跳过",
+                                    canonical_section_title(&section)
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        warnings.push(format!(
+                            "分节 {section} 中的远程 #!include（{}）不被支持，已跳过",
+                            redact_url_label(target)
+                        ));
+                    }
                 }
                 continue;
             }
             match safe_local_name(target) {
                 Some(clean) if visited.insert(clean.to_string()) => {
                     if let Some(sub) = lookup(clean) {
-                        out.push(format!("# --- 展开本地引用 {clean} ---"));
-                        let expanded =
-                            expand_local_includes(&sub, lookup, visited, warnings, depth + 1);
+                        let expanded = expand_includes(
+                            &sub,
+                            lookup,
+                            fetch_remote,
+                            visited,
+                            remote_urls,
+                            warnings,
+                            depth + 1,
+                        );
                         out.push(expanded);
                         // Re-anchor section so following lines in the parent stay in the right section.
                         if !section.is_empty() {
-                            out.push(format!("[{}]", section.trim_start_matches('[').trim_end_matches(']')));
+                            out.push(canonical_section_title(&section));
                         }
                     } else {
                         warnings.push(format!("本地引用 #!include {clean} 在包内/同目录未找到，已跳过"));
@@ -796,6 +1047,90 @@ fn expand_local_includes(
         out.push(raw.to_string());
     }
     out.join("\n")
+}
+
+fn canonical_section_title(section_lower: &str) -> String {
+    match section_lower {
+        "[proxy group]" => "[Proxy Group]".into(),
+        "[rule]" => "[Rule]".into(),
+        "[host]" => "[Host]".into(),
+        "[proxy]" => "[Proxy]".into(),
+        other => other.to_string(),
+    }
+}
+
+fn section_key_normalized(raw_header: &str) -> String {
+    raw_header
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Extracts lines belonging to `section_lower` (`[proxy group]`, `[rule]`, `[host]`) from
+/// either a full Surge `.conf` download (with `[Section]` headers) or a bare rule/group/host list.
+fn extract_remote_section_lines(body: &str, section_lower: &str) -> Vec<String> {
+    let want_key = section_key_normalized(section_lower);
+    let has_headers = body.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with('[') && t.ends_with(']')
+    });
+    let mut out = Vec::new();
+    let mut in_target = !has_headers;
+
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_target = section_key_normalized(trimmed) == want_key;
+            continue;
+        }
+        if !in_target || trimmed.is_empty() {
+            continue;
+        }
+        if section_lower == "[host]" {
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                let domain = lhs.trim();
+                if !rhs.trim().is_empty()
+                    && (domain.contains('.') || domain.starts_with('*') || domain == "localhost")
+                    && !domain.contains(char::is_whitespace)
+                {
+                    out.push(trimmed.to_string());
+                }
+            }
+        } else if section_lower == "[proxy group]" {
+            if trimmed.starts_with('#') || !trimmed.contains('=') {
+                continue;
+            }
+            out.push(trimmed.to_string());
+        } else {
+            // [rule]
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn redact_url_label(raw: &str) -> String {
+    match url::Url::parse(raw.trim()) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("?");
+            let path: String = u.path().chars().take(48).collect();
+            format!("{host}{path}")
+        }
+        Err(_) => {
+            let clean: String = raw.split('?').next().unwrap_or("").chars().take(48).collect();
+            clean
+        }
+    }
 }
 
 fn collect_rule_loss_warnings(resolved_surge: &str, warnings: &mut Vec<String>) {
@@ -922,6 +1257,9 @@ fn preserve_controller(generated: &str, existing: &str) -> String {
     let mut ext_ctrl = None;
     let mut secret = None;
     for line in existing.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
         if line.starts_with("external-controller:") {
             ext_ctrl = Some(line.to_string());
         } else if line.starts_with("secret:") {
@@ -929,11 +1267,26 @@ fn preserve_controller(generated: &str, existing: &str) -> String {
         }
     }
     let mut out = generated.to_string();
-    if let Some(line) = ext_ctrl {
-        out = replace_top_level_value(&out, "external-controller", &line);
+    // Only preserve a non-empty controller address (FlClash often writes `external-controller: ""`).
+    if let (Some(line), Some(_)) = (ext_ctrl, yaml::extract_controller_info(existing).0) {
+        let normalized = line
+            .trim_start_matches("external-controller:")
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if !normalized.is_empty() {
+            out = replace_top_level_value(
+                &out,
+                "external-controller",
+                &format!("external-controller: {normalized}"),
+            );
+        }
     }
     if let Some(line) = secret {
-        out = replace_top_level_value(&out, "secret", &line);
+        if !line.trim_start_matches("secret:").trim().trim_matches('"').trim_matches('\'').is_empty() {
+            out = replace_top_level_value(&out, "secret", &line);
+        }
     }
     out
 }
@@ -1155,6 +1508,108 @@ FINAL,Proxy
         let target = work.path().join("out.yaml");
         let plan = inspect_mihomo_import_for(&src, &target, work.path(), None).unwrap();
         assert_eq!(plan.yaml_text, "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n");
+        assert!(plan.available_profiles.is_empty());
+    }
+
+    #[test]
+    fn process_mapping_covers_cursor_agent_grok_bot_and_cmux() {
+        assert_eq!(
+            map_macos_process_to_windows("/Users/seavey/.local/share/cursor-agent/versions/2026/cursor-agent"),
+            Some("cursor-agent.exe".to_string())
+        );
+        assert_eq!(
+            map_macos_process_to_windows("\"/Applications/Grok Bot/\""),
+            Some("Grok Bot.exe".to_string())
+        );
+        assert_eq!(
+            map_macos_process_to_windows("/Applications/cmux.app/Contents/MacOS/cmux"),
+            Some("cmux.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn remote_includes_expand_into_matching_sections_without_leaking_tokens() {
+        let main_conf = r#"[General]
+http-listen = 0.0.0.0:6152
+
+[Proxy]
+#!include https://airport.example.com/sub?token=supersecret&target=surge
+
+[Proxy Group]
+Main = select, include-all-proxies=true
+#!include https://airport.example.com/sub?token=supersecret&target=surge
+
+[Rule]
+#!include https://airport.example.com/sub?token=supersecret&target=surge
+#!include https://rules.example.com/list.txt
+DOMAIN-SUFFIX,example.org,DIRECT
+
+[Host]
+#!include https://airport.example.com/sub?token=supersecret&target=surge
+foo.local = 10.0.0.1
+"#;
+        let zip = build_zip(&[
+            ("profiles/AI - DNS Proxy.conf", main_conf),
+            ("profiles/TAG.conf", "[Rule]\nDOMAIN-SUFFIX,tag-only.example,MAIN\nFINAL,DIRECT\n"),
+        ]);
+        let work = tempfile::tempdir().unwrap();
+        let target = work.path().join("config.yaml");
+        let cfg_dir = work.path();
+
+        let fetch = |url: &str| -> Result<String, String> {
+            if url.starts_with("https://rules.example.com/") {
+                return Ok("DOMAIN-SUFFIX,from-bare-list.example,Main\n# comment\n".to_string());
+            }
+            Ok("[Proxy Group]\nFromRemote = select, DIRECT\n\n[Rule]\nDOMAIN-SUFFIX,from-conf.example,FromRemote\n\n[Host]\n*.corp.example = server:10.1.1.1\ninvalid_general = value\n".to_string())
+        };
+
+        let plan = inspect_mihomo_import_inner(
+            &zip.path,
+            &target,
+            cfg_dir,
+            None,
+            None,
+            &fetch,
+        )
+        .unwrap();
+
+        // [Proxy] include becomes an http proxy-provider (not inlined)
+        assert!(plan.yaml_text.contains("proxy-providers:"));
+        assert!(plan.yaml_text.contains("airport.example.com"));
+        // [Proxy Group] and [Rule] and [Host] remote content inlined
+        assert!(plan.yaml_text.contains("FromRemote"), "yaml was:\n{}", plan.yaml_text);
+        assert!(plan.yaml_text.contains("from-conf.example"));
+        assert!(plan.yaml_text.contains("from-bare-list.example"));
+        assert!(plan.yaml_text.contains("example.org"));
+        assert!(plan.yaml_text.contains("corp.example"));
+        assert!(!plan.yaml_text.contains("invalid_general"));
+        // No token leaked into warnings
+        for w in &plan.warnings {
+            assert!(!w.contains("supersecret"), "token leaked in warning: {w}");
+        }
+        assert_eq!(plan.available_profiles.len(), 2);
+        assert_eq!(plan.source_path, zip.path);
+
+        // Switch main profile via profile_key
+        let plan2 = inspect_mihomo_import_inner(
+            &zip.path,
+            &target,
+            cfg_dir,
+            None,
+            Some("TAG.conf"),
+            &fetch,
+        )
+        .unwrap();
+        assert_eq!(plan2.profile_name, "TAG");
+        assert!(plan2.yaml_text.contains("tag-only.example"));
+
+        // Offline fetch leaves clean warning and keeps rest of config
+        let offline_plan = inspect_mihomo_import_for(&zip.path, &target, cfg_dir, None).unwrap();
+        assert!(offline_plan.yaml_text.contains("example.org"));
+        assert!(offline_plan.warnings.iter().any(|w| w.contains("无法展开")));
+        for w in &offline_plan.warnings {
+            assert!(!w.contains("supersecret"));
+        }
     }
 }
 

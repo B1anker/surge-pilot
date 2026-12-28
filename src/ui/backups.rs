@@ -838,6 +838,29 @@ impl SurgePilotApp {
                                     )
                                     .child("导入配置"),
                             )
+                            .when(crate::surge::is_mihomo_backend(), |el| {
+                                el.child(
+                                    h_flex()
+                                        .id("bk-open-mihomo-core-btn")
+                                        .test_support()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .bg(p.surface)
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(p.fg_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_mihomo_core_modal(window, cx);
+                                        }))
+                                        .child("mihomo 内核"),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .id("bk-open-export-modal")

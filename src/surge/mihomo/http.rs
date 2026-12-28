@@ -1,7 +1,18 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
+
+/// Creates a process command without flashing a console window on Windows.
+pub fn quiet_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
 
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
@@ -195,7 +206,8 @@ fn request_via_curl(
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
     let secs = timeout.as_secs().max(1).to_string();
-    let mut cmd = Command::new(crate::platform::curl_bin());
+    let mut cmd = quiet_command(crate::platform::curl_bin());
+    cmd.stdin(Stdio::null());
     cmd.args([
         "-sS",
         "--max-time",
@@ -236,6 +248,70 @@ fn request_via_curl(
         status,
         body: stdout[..nl].to_vec(),
     })
+}
+
+/// Downloads remote text (e.g. Surge `#!include` payloads) following redirects over
+/// http/https only, requesting Surge-formatted output and enforcing a byte cap.
+pub fn fetch_remote_text(
+    full_url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let parsed = url::Url::parse(full_url).map_err(|e| format!("无效的远程引用 URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("不支持的远程引用协议: {}", parsed.scheme()));
+    }
+    let secs = timeout.as_secs().max(1).to_string();
+    let cap = max_bytes.to_string();
+    let mut cmd = quiet_command(crate::platform::curl_bin());
+    let out = cmd
+        .stdin(Stdio::null())
+        .args([
+            "-sS",
+            "-L",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-time",
+            &secs,
+            "--max-filesize",
+            &cap,
+            "-A",
+            "Surge/5.10",
+            "-w",
+            "\n%{http_code}",
+            full_url,
+        ])
+        .output()
+        .map_err(|e| format!("调用 curl 下载远程引用失败: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("下载远程引用失败（exit {:?}）", out.status.code())
+        } else {
+            err
+        });
+    }
+    let stdout = out.stdout;
+    let Some(nl) = stdout.iter().rposition(|&b| b == b'\n') else {
+        return Err("无法解析 curl 下载响应".into());
+    };
+    let status: u16 = String::from_utf8_lossy(&stdout[nl + 1..])
+        .trim()
+        .parse()
+        .map_err(|_| "无效的 HTTP 状态码".to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("远程引用返回 HTTP {status}"));
+    }
+    let body = &stdout[..nl];
+    if body.len() > max_bytes {
+        return Err(format!("远程引用内容过大（超过 {max_bytes} 字节），已拒绝"));
+    }
+    let text = String::from_utf8_lossy(body).into_owned();
+    Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
 #[cfg(test)]

@@ -282,9 +282,12 @@ pub(crate) fn map_macos_process_to_windows(raw: &str) -> Option<String> {
         ("claude", "claude.exe"),
         ("chatgpt", "ChatGPT.exe"),
         ("codex", "codex.exe"),
+        ("cursor-agent", "cursor-agent.exe"),
         ("cursor", "Cursor.exe"),
         ("antigravity", "Antigravity.exe"),
         ("agy", "agy.exe"),
+        ("grok bot", "Grok Bot.exe"),
+        ("cmux", "cmux.exe"),
         ("gemini", "gemini.exe"),
         ("git-remote-http", "git-remote-http.exe"),
     ];
