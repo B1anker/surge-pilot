@@ -64,7 +64,7 @@ surge-pilot.exe --check-live
 | 视图 | mihomo / Windows 实现 |
 | :--- | :--- |
 | **分流规则** | 无损编辑 `config.yaml` 的 `rules:` 段（保留所有注释、顺序和禁用规则 `# surge-pilot-disabled:`），自动识别 `Cursor.exe` 等 Windows 进程规则；保存前自动备份到 `%APPDATA%\Surge Pilot\backups\Rules_*` 并热重载 |
-| **实时流量** | 轮询 `GET /connections` 实时聚合进程、域名、策略组流量与当前会话小时分布 |
+| **实时流量** | 轮询 `GET /connections` 实时聚合进程、域名、策略组流量与当前会话小时分布；支持点击域名或进程名一键复制（或复制图标） |
 | **DNS 与 Host** | 无损编辑 `dns.nameserver-policy:`（指定 DNS）与 `hosts:`（固定 IP），保护 Tailscale `*.ts.net`；内置纯 Rust UDP DNS + DoH 探测及 `GET /dns/query` 查询 |
 | **策略组** | 通过 `GET /proxies` 实时读取策略组与当前选中节点，通过 `GET /group/{name}/delay` 测速 |
 | **诊断** | 结合 `GET /rules`、本地缓存 `rule-providers` 与 `/proxies` 解析链路，给出完整规则命中与落点节点 |
@@ -84,3 +84,22 @@ surge-pilot.exe --check-live
 - `Ctrl+Shift+L`：切换明暗主题
 - `Ctrl+1` ~ `Ctrl+8`：切换 8 个主视图
 - `Ctrl+W` / `Ctrl+Q` / `Alt+F4`：关闭窗口 / 退出
+
+---
+
+## 5. 独立 mihomo 托管（免装 FlClash / 内核自动获取 / 开机自启）
+
+Surge Pilot 可以在不依赖 FlClash、Clash Verge 的情况下独立托管一份 mihomo 内核（默认配置目录 `%APPDATA%\Surge Pilot\mihomo`）。打开顶栏的 **「mihomo 内核」** 面板即可看到以下能力：
+
+1. **内核自动查找与下载**：
+   - 依次查找：手动指定的 `core_path` → 配置目录下的 `core\mihomo.exe` → 本程序同目录（或 `core/`）下的 `mihomo.exe` → 系统 `PATH` / winget 安装路径。
+   - 如果机器上完全没有 mihomo，点击 **「下载内核」**，或在 **「启动 / 重启独立内核」** 时检测到缺少内核，会自动从 `MetaCubeX/mihomo` GitHub 官方 Release 获取最新 Windows amd64（优先 `compatible` 通用指令集版本）压缩包并解压到 `<配置目录>\core\mihomo.exe`。发布包本身不捆绑第三方内核二进制。
+2. **开机自启（含 TUN）开关**：
+   - 打开面板内的 **「开机自启 mihomo（含 TUN，最高权限免 UAC）」**，程序会按本机**当前实际**的内核路径、配置目录和当前登录用户动态生成隐藏启动脚本（`run-mihomo-tun.cmd` 与 `run-mihomo-tun-hidden.vbs`），并在 Windows **任务计划程序**中注册 `SurgePilot-Mihomo-TUN` 计划任务（登录触发、最高权限运行、无运行时长上限、失败自动重试）。
+   - 首次开启/关闭时会通过 PowerShell `-EncodedCommand` 请求一次管理员授权（UAC）；之后每次开机自动以管理员权限静默启动 mihomo，不再弹 UAC，也不需要先打开 Surge Pilot。
+   - 开启时若配置里 `tun.enable` 为 `false`，会自动改写为 `true`（原配置备份为 `config.yaml.before-autostart.bak`）。再次点击开关即可注销该计划任务。
+3. **界面与内核完全独立运行**：
+   - 关闭或退出 Surge Pilot 窗口**不会**停止 mihomo，系统代理 / TUN 分流照常工作。
+   - 只有主动点击 **「停止托管内核」**（或「重启」）才会结束对应内核进程；若内核以管理员权限运行（例如 TUN 模式），停止时同样会请求一次管理员提权。反之如果内核不是由 Surge Pilot 托管启动的，只有点了这些托管按钮才会影响它。
+4. **界面图标与版本信息**：
+   - Windows 可执行文件内嵌多尺寸 `AppIcon.ico`（ID = 1）与版本信息，任务栏、标题栏、Alt+Tab、文件资源管理器属性页均显示 Surge Pilot 图标与产品名。

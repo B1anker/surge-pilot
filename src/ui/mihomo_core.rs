@@ -1,10 +1,11 @@
 use super::style::{Palette, card, spinning_icon};
 use super::*;
-use crate::surge::mihomo::{self, MihomoSettings, core};
+use crate::surge::mihomo::{self, MihomoSettings, autostart, core};
 
 pub(super) struct MihomoCorePanel {
     pub open: bool,
     pub busy: bool,
+    pub autostart_enabled: bool,
     pub core_input: Entity<InputState>,
     pub api_input: Entity<InputState>,
     pub secret_input: Entity<InputState>,
@@ -19,6 +20,7 @@ impl MihomoCorePanel {
         Self {
             open: false,
             busy: false,
+            autostart_enabled: autostart::is_tun_autostart_enabled(),
             core_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("留空自动查找 mihomo.exe（PATH / winget）")
             }),
@@ -67,6 +69,7 @@ impl SurgePilotApp {
         });
         self.mihomo_core_panel.open = true;
         self.mihomo_core_panel.busy = false;
+        self.mihomo_core_panel.autostart_enabled = autostart::is_tun_autostart_enabled();
         self.mihomo_core_panel.note = None;
         self.mihomo_core_panel.error = None;
         self.import_panel.open = false;
@@ -210,7 +213,10 @@ impl SurgePilotApp {
         }
         self.mihomo_core_panel.busy = true;
         self.mihomo_core_panel.error = None;
-        self.mihomo_core_panel.note = Some("正在启动独立 mihomo 内核（最多等待 45 秒）…".into());
+        self.mihomo_core_panel.note = Some(
+            "正在启动独立 mihomo 内核（若无内核将自动下载官方版本；开启 TUN 时可能弹出一次管理员授权）…"
+                .into(),
+        );
         cx.notify();
 
         let config_path = s.config_path();
@@ -261,6 +267,116 @@ impl SurgePilotApp {
                     }
                     Err(e) => {
                         app.mihomo_core_panel.error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn download_mihomo_core_now(&mut self, cx: &mut Context<Self>) {
+        if self.mihomo_core_panel.busy {
+            return;
+        }
+        let s = self.mihomo_settings_from_inputs(cx);
+        if let Err(e) = mihomo::save_settings(&s) {
+            self.mihomo_core_panel.error = Some(format!("保存设置失败: {e}"));
+            cx.notify();
+            return;
+        }
+        self.mihomo_core_panel.busy = true;
+        self.mihomo_core_panel.error = None;
+        self.mihomo_core_panel.note = Some("正在从 MetaCubeX 官方 Release 下载最新 mihomo 内核…".into());
+        cx.notify();
+
+        let dir = s.config_dir_path();
+        let bg = cx.background_executor().clone();
+        let task = bg.spawn(async move { core::download_official_core(&dir) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.mihomo_core_panel.busy = false;
+                match res {
+                    Ok(path) => {
+                        app.mihomo_core_panel.note =
+                            Some(format!("内核下载完成并已设为当前内核：{}", path.display()));
+                        app.mihomo_core_panel.error = None;
+                        app.set_status("mihomo 内核已就绪", false, cx);
+                    }
+                    Err(e) => {
+                        app.mihomo_core_panel.error = Some(e.clone());
+                        app.mihomo_core_panel.note = None;
+                        app.set_status("下载 mihomo 内核失败", true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_mihomo_autostart(&mut self, cx: &mut Context<Self>) {
+        if self.mihomo_core_panel.busy {
+            return;
+        }
+        let s = self.mihomo_settings_from_inputs(cx);
+        if let Err(e) = mihomo::save_settings(&s) {
+            self.mihomo_core_panel.error = Some(format!("保存设置失败: {e}"));
+            cx.notify();
+            return;
+        }
+        let enable = !self.mihomo_core_panel.autostart_enabled;
+        self.mihomo_core_panel.busy = true;
+        self.mihomo_core_panel.error = None;
+        self.mihomo_core_panel.note = Some(if enable {
+            "正在开启开机自启（需要管理员权限，请在 UAC 弹窗点「是」）…".into()
+        } else {
+            "正在关闭开机自启…".into()
+        });
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        let task = bg.spawn(async move {
+            let core_path = match core::find_core_binary() {
+                Some(p) => p,
+                None if enable => core::download_official_core(&s.config_dir_path())?,
+                None => return Err("未找到 mihomo 内核路径".to_string()),
+            };
+            let config_path = s.config_path();
+            if enable {
+                let dir = s.config_dir_path();
+                let _ = std::fs::create_dir_all(&dir);
+                let existing = std::fs::read_to_string(&config_path)
+                    .map_err(|e| format!("读取配置失败（请先生成或导入配置）: {e}"))?;
+                let updated = autostart::set_tun_enabled_in_yaml(&existing, true);
+                if updated != existing {
+                    let bak = dir.join("config.yaml.before-autostart.bak");
+                    if !bak.exists() {
+                        let _ = std::fs::write(&bak, &existing);
+                    }
+                    std::fs::write(&config_path, &updated)
+                        .map_err(|e| format!("写入配置开启 TUN 失败: {e}"))?;
+                }
+            }
+            autostart::set_tun_autostart(enable, &core_path, &s.config_dir_path(), &config_path)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.mihomo_core_panel.busy = false;
+                app.mihomo_core_panel.autostart_enabled = autostart::is_tun_autostart_enabled();
+                match res {
+                    Ok(msg) => {
+                        app.mihomo_core_panel.note = Some(format!(
+                            "{msg}。开机自启独立于 Surge Pilot，关闭本软件也会照常运行。"
+                        ));
+                        app.mihomo_core_panel.error = None;
+                        app.set_status("mihomo 开机自启设置已更新", false, cx);
+                    }
+                    Err(e) => {
+                        app.mihomo_core_panel.error = Some(e);
+                        app.mihomo_core_panel.note = None;
                     }
                 }
                 cx.notify();
@@ -428,7 +544,7 @@ impl SurgePilotApp {
                                 if let Some(found) = &core_found {
                                     format!("已探测到：{}", found.display())
                                 } else {
-                                    "未自动探测到 mihomo.exe，可安装：winget install --id MetaCubeX.Mihomo".to_string()
+                                    "未自动探测到 mihomo.exe：点击下方「下载内核」可自动获取官方版本，或执行 winget install --id MetaCubeX.Mihomo".to_string()
                                 },
                                 &panel.core_input,
                             ))
@@ -451,7 +567,82 @@ impl SurgePilotApp {
                                 "配置文件名",
                                 format!("当前生效目标：{}", current_cfg.display()),
                                 &panel.file_input,
-                            )),
+                            ))
+                            .child(
+                                h_flex()
+                                    .id("mihomo-core-autostart-toggle")
+                                    .test_support()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if panel.autostart_enabled {
+                                        p.accent.opacity(0.45)
+                                    } else {
+                                        p.border_strong
+                                    })
+                                    .bg(if panel.autostart_enabled {
+                                        p.accent_soft
+                                    } else {
+                                        p.surface_subtle
+                                    })
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(!panel.busy, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.border_color(p.accent))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_mihomo_autostart(cx);
+                                            }))
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.fg)
+                                                    .child("开机自启 mihomo（含 TUN，最高权限免 UAC）"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.fg_muted)
+                                                    .whitespace_normal()
+                                                    .child("通过 Windows 任务计划按本机当前内核与配置路径动态注册；登录后自动后台运行，不启动 Surge Pilot 也不受影响。"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(if panel.autostart_enabled {
+                                                p.accent
+                                            } else {
+                                                p.surface
+                                            })
+                                            .border_1()
+                                            .border_color(if panel.autostart_enabled {
+                                                p.accent
+                                            } else {
+                                                p.border_strong
+                                            })
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(if panel.autostart_enabled {
+                                                p.accent_fg
+                                            } else {
+                                                p.fg_secondary
+                                            })
+                                            .child(if panel.autostart_enabled { "已开启" } else { "未开启" }),
+                                    ),
+                            ),
                     ),
             )
             .when_some(panel.note.clone(), |el, note| {
@@ -512,8 +703,13 @@ impl SurgePilotApp {
                             ))
                             .child(secondary_btn(
                                 "mihomo-core-open-dir",
-                                "打开配置目录",
+                                "打开目录",
                                 Self::open_mihomo_config_folder,
+                            ))
+                            .child(secondary_btn(
+                                "mihomo-core-download",
+                                "下载内核",
+                                Self::download_mihomo_core_now,
                             )),
                     )
                     .child(
