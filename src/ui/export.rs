@@ -1,5 +1,8 @@
 use super::style::{Palette, card, spinning_icon};
 use super::*;
+use crate::surge::mihomo::import::{
+    MihomoImportPlan, apply_mihomo_import, inspect_mihomo_import, inspect_mihomo_import_profile,
+};
 use crate::surge::{
     ExportOptions, ExportPlan, ImportPlan, build_export_plan, default_export_filename,
     export_bundle_to_path, format_bytes, import_bundle_to_live, inspect_import_bundle,
@@ -25,11 +28,20 @@ impl Panel {
     }
 }
 
+pub(super) struct MihomoDoneBanner {
+    pub headline: String,
+    pub meta_lines: Vec<String>,
+    pub notes: Vec<String>,
+}
+
 pub(super) struct ImportPanel {
     pub open: bool,
     pub loading: bool,
     pub importing: bool,
+    pub switching_profile: bool,
     pub plan: Option<ImportPlan>,
+    pub mihomo_plan: Option<MihomoImportPlan>,
+    pub mihomo_done: Option<MihomoDoneBanner>,
     pub selected: HashSet<String>,
     pub error: Option<String>,
 }
@@ -40,7 +52,10 @@ impl ImportPanel {
             open: false,
             loading: false,
             importing: false,
+            switching_profile: false,
             plan: None,
+            mihomo_plan: None,
+            mihomo_done: None,
             selected: HashSet::new(),
             error: None,
         }
@@ -48,9 +63,7 @@ impl ImportPanel {
 }
 
 fn default_export_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let downloads = home.join("Downloads");
     if downloads.is_dir() { downloads } else { home }
 }
@@ -73,24 +86,38 @@ impl SurgePilotApp {
     }
 
     pub(super) fn close_import_modal(&mut self, cx: &mut Context<Self>) {
-        if self.import_panel.importing || self.import_panel.loading {
+        if self.import_panel.importing || self.import_panel.loading || self.import_panel.switching_profile {
             return;
         }
         self.import_panel.open = false;
         self.import_panel.error = None;
+        self.import_panel.mihomo_plan = None;
+        self.import_panel.mihomo_done = None;
         cx.notify();
     }
 
     pub(super) fn start_import_picker(&mut self, cx: &mut Context<Self>) {
-        if self.import_panel.loading || self.import_panel.importing {
+        if self.import_panel.loading || self.import_panel.importing || self.import_panel.switching_profile {
             return;
         }
         self.export_panel.open = false;
+        // Open the import modal right away so the user gets immediate in-app feedback even while
+        // the native file dialog is opening (or if it fails to open).
+        self.import_panel.open = true;
+        self.import_panel.mihomo_done = None;
+        self.import_panel.error = None;
+        cx.notify();
+        let is_mihomo = crate::surge::is_mihomo_backend();
+        let prompt_text = if is_mihomo {
+            "选择 Surge 导出包 (.zip)、Surge 配置 (.conf) 或 mihomo 配置 (.yaml)"
+        } else {
+            "选择要导入的 Surge Pilot 配置包 (.zip)"
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择要导入的 Surge Pilot 配置包 (.zip)".into()),
+            prompt: Some(prompt_text.into()),
         });
 
         cx.spawn(async move |this, cx| {
@@ -100,7 +127,10 @@ impl SurgePilotApp {
                 Ok(Ok(None)) | Err(_) => None,
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |app, cx| {
-                        app.set_status(format!("打开文件选择器失败: {e}"), true, cx);
+                        app.import_panel.open = true;
+                        app.import_panel.loading = false;
+                        app.import_panel.error = Some(format!("打开文件选择器失败: {e}"));
+                        cx.notify();
                     });
                     return;
                 }
@@ -114,13 +144,31 @@ impl SurgePilotApp {
                 app.import_panel.open = true;
                 app.import_panel.loading = true;
                 app.import_panel.importing = false;
+                app.import_panel.switching_profile = false;
                 app.import_panel.plan = None;
+                app.import_panel.mihomo_plan = None;
+                app.import_panel.mihomo_done = None;
                 app.import_panel.selected.clear();
                 app.import_panel.error = None;
                 cx.notify();
             });
 
             let bg = cx.background_executor().clone();
+            if is_mihomo {
+                let result = bg
+                    .spawn(async move { inspect_mihomo_import(&zip_path) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.import_panel.loading = false;
+                    match result {
+                        Ok(plan) => app.import_panel.mihomo_plan = Some(plan),
+                        Err(e) => app.import_panel.error = Some(e),
+                    }
+                    cx.notify();
+                });
+                return;
+            }
+
             let result = bg
                 .spawn(async move { inspect_import_bundle(&zip_path) })
                 .await;
@@ -148,6 +196,10 @@ impl SurgePilotApp {
 
     pub(super) fn confirm_import_bundle(&mut self, cx: &mut Context<Self>) {
         if self.import_panel.importing || self.import_panel.loading {
+            return;
+        }
+        if self.import_panel.mihomo_plan.is_some() {
+            self.confirm_import_mihomo(cx);
             return;
         }
         let Some(plan) = self.import_panel.plan.as_ref() else {
@@ -263,6 +315,144 @@ impl SurgePilotApp {
                         app.import_panel.error = Some(e.clone());
                         app.set_status(format!("导入失败: {e}"), true, cx);
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_import_mihomo(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.import_panel.mihomo_plan.clone() else {
+            return;
+        };
+        let selections_total = plan.policy_group_selections.len();
+        self.import_panel.importing = true;
+        self.import_panel.error = None;
+        self.import_panel.mihomo_done = None;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        let task = bg.spawn(async move {
+            let res = apply_mihomo_import(&plan);
+            let backups = list_backups();
+            let ws = if res.is_ok() {
+                Some(SurgeWorkspace::load())
+            } else {
+                None
+            };
+            (res, backups, ws)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (res, backups, new_ws) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.import_panel.importing = false;
+                app.backups = backups;
+                app.backups_panel.invalidate_caches();
+                match res {
+                    Ok(summary) => {
+                        if let Some(ws) = new_ws {
+                            app.workspace = ws;
+                            app.saved = app.workspace.clone();
+                            app.rebuild_render_caches();
+                        }
+                        app.dns.reload_from_disk();
+                        let precheck_note = if summary.prechecked {
+                            "已通过 mihomo -t 内核预检".to_string()
+                        } else {
+                            "未找到 mihomo 内核二进制，已跳过 -t 预检".to_string()
+                        };
+                        let backup_note = if summary.safety_backup_name.is_empty() {
+                            "首次导入（原目录无旧配置，未生成安全备份）".to_string()
+                        } else {
+                            format!("已自动创建安全备份 {}", summary.safety_backup_name)
+                        };
+                        let applied_note = if selections_total > 0 {
+                            format!(
+                                "已恢复 {}/{} 项策略组选择",
+                                summary.applied_selections, selections_total
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let reload_desc = if summary.core_auto_started {
+                            "已自动启动 Surge Pilot 独立 mihomo 内核".to_string()
+                        } else if summary.reloaded {
+                            "已热重载到运行中的 mihomo 内核".to_string()
+                        } else {
+                            "配置已写入磁盘，当前没有已连接的 mihomo 内核".to_string()
+                        };
+
+                        if summary.warnings.is_empty() {
+                            app.import_panel.open = false;
+                            app.import_panel.mihomo_plan = None;
+                            app.set_status(
+                                format!("{reload_desc} · {precheck_note} · {backup_note}"),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            // Keep modal open and show non-fatal notes in a neutral/success result card
+                            // (never in the red error box — nothing failed and modal stays closable).
+                            let mut meta = vec![precheck_note, backup_note];
+                            if !applied_note.is_empty() {
+                                meta.push(applied_note);
+                            }
+                            app.import_panel.mihomo_done = Some(MihomoDoneBanner {
+                                headline: reload_desc,
+                                meta_lines: meta,
+                                notes: summary.warnings,
+                            });
+                            app.set_status("mihomo 配置已导入，详情见弹窗", false, cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.import_panel.error = Some(e.clone());
+                        app.set_status(format!("导入失败: {e}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn switch_mihomo_import_profile(&mut self, profile_key: String, cx: &mut Context<Self>) {
+        if self.import_panel.loading
+            || self.import_panel.importing
+            || self.import_panel.switching_profile
+        {
+            return;
+        }
+        let Some(current) = self.import_panel.mihomo_plan.as_ref() else {
+            return;
+        };
+        let cur_stem = std::path::Path::new(&current.profile_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&current.profile_name);
+        let want_stem = std::path::Path::new(&profile_key)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&profile_key);
+        if cur_stem == want_stem {
+            return;
+        }
+        let source_path = current.source_path.clone();
+        self.import_panel.switching_profile = true;
+        self.import_panel.error = None;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        let task = bg.spawn(async move { inspect_mihomo_import_profile(&source_path, &profile_key) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.import_panel.switching_profile = false;
+                match res {
+                    Ok(plan) => app.import_panel.mihomo_plan = Some(plan),
+                    Err(e) => app.import_panel.error = Some(e),
                 }
                 cx.notify();
             });
@@ -879,6 +1069,7 @@ impl SurgePilotApp {
         Some(
             div()
                 .id("export-modal-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
@@ -916,13 +1107,117 @@ impl SurgePilotApp {
             })
             .unwrap_or(0);
         let is_redacted = panel.plan.as_ref().is_some_and(|pl| pl.redacted);
+        let is_mihomo_view = crate::surge::is_mihomo_backend()
+            || panel.mihomo_plan.is_some()
+            || (panel.plan.is_none() && panel.error.as_deref().is_some_and(|e| e.contains("mihomo")));
         let can_import = !panel.loading
             && !panel.importing
-            && !is_redacted
-            && panel.plan.is_some()
-            && selected_count > 0;
+            && !panel.switching_profile
+            && panel.mihomo_done.is_none()
+            && if panel.mihomo_plan.is_some() {
+                true
+            } else {
+                !is_redacted && panel.plan.is_some() && selected_count > 0
+            };
 
-        let content: AnyElement = if panel.loading {
+        let content: AnyElement = if let Some(done) = &panel.mihomo_done {
+            let meta_rows: Vec<AnyElement> = done
+                .meta_lines
+                .iter()
+                .map(|m| {
+                    div()
+                        .text_xs()
+                        .text_color(p.fg_secondary)
+                        .child(format!("• {m}"))
+                        .into_any_element()
+                })
+                .collect();
+            let note_rows: Vec<AnyElement> = done
+                .notes
+                .iter()
+                .map(|w| {
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .size(px(12.))
+                                .text_color(p.warning)
+                                .flex_shrink_0()
+                                .mt_0p5(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(p.fg_secondary)
+                                .child(w.clone()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            v_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .px_3()
+                        .py_3()
+                        .rounded_lg()
+                        .bg(p.success.opacity(0.1))
+                        .border_1()
+                        .border_color(p.success.opacity(0.32))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(14.))
+                                        .text_color(p.success),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.fg)
+                                        .child(done.headline.clone()),
+                                ),
+                        )
+                        .children(meta_rows),
+                )
+                .when(!note_rows.is_empty(), |el| {
+                    el.child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg_secondary)
+                                    .child(format!("非致命提醒（不影响已写入配置的使用，{} 条）", note_rows.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("import-mihomo-done-notes")
+                                    .test_support()
+                                    .w_full()
+                                    .max_h(px(240.))
+                                    .overflow_y_scrollbar()
+                                    .p_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.surface_subtle)
+                                    .child(v_flex().gap_1p5().children(note_rows)),
+                            ),
+                    )
+                })
+                .into_any_element()
+        } else if panel.loading {
             h_flex()
                 .w_full()
                 .py_8()
@@ -1172,8 +1467,274 @@ impl SurgePilotApp {
                     el.child(div().text_xs().text_color(p.fg_muted).child(hint))
                 })
                 .into_any_element()
+        } else if let Some(mplan) = &panel.mihomo_plan {
+            let stat_rows: Vec<AnyElement> = mplan
+                .stats_lines
+                .iter()
+                .map(|line| {
+                    div()
+                        .text_xs()
+                        .text_color(p.fg_secondary)
+                        .child(format!("• {line}"))
+                        .into_any_element()
+                })
+                .collect();
+            let profile_chips: Vec<AnyElement> = mplan
+                .available_profiles
+                .iter()
+                .enumerate()
+                .map(|(idx, fname)| {
+                    let stem = std::path::Path::new(fname)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(fname);
+                    let active = stem == mplan.profile_name;
+                    let key = fname.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("import-profile-chip-{idx}")))
+                        .test_support()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.border_strong })
+                        .bg(if active {
+                            p.accent.opacity(0.14)
+                        } else {
+                            p.surface
+                        })
+                        .text_xs()
+                        .text_color(if active { p.accent } else { p.fg_secondary })
+                        .when(!panel.switching_profile, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.switch_mihomo_import_profile(key.clone(), cx);
+                                }))
+                        })
+                        .child(fname.clone())
+                        .into_any_element()
+                })
+                .collect();
+            let warning_rows: Vec<AnyElement> = mplan
+                .warnings
+                .iter()
+                .map(|w| {
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .size(px(12.))
+                                .text_color(p.warning)
+                                .flex_shrink_0()
+                                .mt_0p5(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(p.fg_secondary)
+                                .child(w.clone()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(p.surface_subtle)
+                        .border_1()
+                        .border_color(p.border)
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.fg_secondary)
+                                .truncate()
+                                .child(format!("{} · {}", mplan.source_name, mplan.kind_label)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .flex_shrink_0()
+                                .bg(p.success.opacity(0.14))
+                                .text_color(p.success)
+                                .child("将转为 mihomo YAML"),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(p.surface_subtle)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(format!("目标配置: {}", mplan.profile_name)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.fg_muted)
+                                .child(mplan.target_path.display().to_string()),
+                        )
+                        .children(stat_rows),
+                )
+                .when(mplan.available_profiles.len() > 1, |el| {
+                    el.child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.fg_secondary)
+                                            .child("主配置选择（TAG.conf / 小飞象.conf 等机场订阅配置各自独立，可切换预览）"),
+                                    )
+                                    .when(panel.switching_profile, |e2| {
+                                        e2.child(spinning_icon("import-profile-spin", px(12.), p.accent))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(90.))
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(profile_chips),
+                                    ),
+                            ),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg_secondary)
+                                .child(if mplan.warnings.is_empty() {
+                                    "转换提示（无未迁移项）".to_string()
+                                } else {
+                                    format!("需注意的未完全迁移项（{}）", mplan.warnings.len())
+                                }),
+                        )
+                        .when(!warning_rows.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .id("import-mihomo-warnings")
+                                    .test_support()
+                                    .w_full()
+                                    .max_h(px(190.))
+                                    .overflow_y_scrollbar()
+                                    .p_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(p.warning.opacity(0.35))
+                                    .bg(p.warning.opacity(0.08))
+                                    .child(v_flex().gap_1p5().children(warning_rows)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.fg_muted)
+                        .whitespace_normal()
+                        .child(
+                            "Surge Pilot 独立托管 mihomo（配置写入上方独立目录，不改动 FlClash）。导入前先用 mihomo -t 预检，通过后备份并写入：若内核已在运行则热重载，未运行则自动拉起独立 mihomo 内核；保留有效 external-controller 并尽量恢复策略组选择。",
+                        ),
+                )
+                .into_any_element()
         } else {
-            div().into_any_element()
+            let idle_hint = if is_mihomo_view {
+                "点击下方按钮选择要导入的文件，或直接将 .zip / .conf / .yaml 路径交给文件对话框。选择后会先解析预览并执行 mihomo -t 预检，确认无误后再写入。"
+            } else {
+                "点击下方按钮选择要恢复的 Surge Pilot 导出包（.zip），读取后会先展示包含的文件清单，确认后再备份并恢复。"
+            };
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_6()
+                .rounded_lg()
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface_subtle)
+                .child(
+                    Icon::new(IconName::FolderOpen)
+                        .size(px(26.))
+                        .text_color(p.accent),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg)
+                        .child("选择要导入的配置文件"),
+                )
+                .child(
+                    div()
+                        .max_w(px(440.))
+                        .text_xs()
+                        .text_color(p.fg_muted)
+                        .text_center()
+                        .whitespace_normal()
+                        .child(idle_hint),
+                )
+                .child(
+                    h_flex()
+                        .id("import-pick-file")
+                        .test_support()
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(p.primary_bg())
+                        .text_color(p.accent_fg)
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.primary_bg_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_import_picker(cx);
+                        }))
+                        .child(Icon::new(IconName::FolderOpen).size(px(12.)).text_color(p.accent_fg))
+                        .child("选择文件…"),
+                )
+                .into_any_element()
         };
 
         let modal = card(p)
@@ -1215,14 +1776,22 @@ impl SurgePilotApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.fg)
-                                            .child("导入配置包（.zip）"),
+                                            .child(if is_mihomo_view {
+                                                "导入配置到 mihomo"
+                                            } else {
+                                                "导入配置包（.zip）"
+                                            }),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(p.fg_muted)
-                                    .child("从原样导出包恢复 SurgePilot 独立配置与 Surge 配置文件"),
+                                    .child(if is_mihomo_view {
+                                        "支持 Surge Pilot 导出包 (.zip，自动转换)、Surge .conf 或 mihomo .yaml"
+                                    } else {
+                                        "从原样导出包恢复 SurgePilot 独立配置与 Surge 配置文件"
+                                    }),
                             ),
                     )
                     .child(
@@ -1237,7 +1806,13 @@ impl SurgePilotApp {
                             .child(Icon::new(IconName::Close).size(px(14.)).text_color(p.fg_muted)),
                     ),
             )
-            .child(content)
+            .child(
+                div()
+                    .w_full()
+                    .max_h(px(540.))
+                    .overflow_y_scrollbar()
+                    .child(content),
+            )
             .when_some(panel.error.clone(), |el, err| {
                 el.child(
                     div()
@@ -1269,80 +1844,108 @@ impl SurgePilotApp {
             .child(
                 h_flex()
                     .w_full()
-                    .justify_end()
+                    .justify_between()
                     .items_center()
                     .gap_2()
                     .pt_1()
                     .child(
-                        div()
-                            .id("import-modal-cancel")
-                            .test_support()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.surface)
-                            .text_xs()
-                            .text_color(p.fg_secondary)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_import_modal(cx)))
-                            .child("取消"),
-                    )
-                    .child(
                         h_flex()
-                            .id("import-modal-confirm")
-                            .test_support()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded_lg()
-                            .bg(if can_import {
-                                p.primary_bg()
-                            } else {
-                                p.surface_subtle.into()
+                            .gap_2()
+                            .when(is_mihomo_view, |el| {
+                                el.child(
+                                    h_flex()
+                                        .id("import-open-mihomo-core")
+                                        .test_support()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .bg(p.surface)
+                                        .text_xs()
+                                        .text_color(p.fg_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_mihomo_core_modal(window, cx);
+                                        }))
+                                        .child("mihomo 内核设置"),
+                                )
                             })
-                            .text_color(if can_import {
-                                p.accent_fg
-                            } else {
-                                p.fg_muted
-                            })
-                            .when(can_import, |el| {
-                                el.shadow(p.accent_shadows())
+                            .child(
+                                div()
+                                    .id("import-modal-cancel")
+                                    .test_support()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .bg(p.surface)
+                                    .text_xs()
+                                    .text_color(p.fg_secondary)
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(p.primary_bg_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_import_bundle(cx);
-                                    }))
-                            })
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if panel.importing {
-                                spinning_icon("import-spinner", px(12.), p.fg_muted)
-                                    .into_any_element()
-                            } else {
-                                Icon::new(IconName::Check)
-                                    .size(px(12.))
-                                    .text_color(if can_import {
-                                        p.accent_fg
-                                    } else {
-                                        p.fg_muted
-                                    })
-                                    .into_any_element()
-                            })
-                            .child(if panel.importing {
-                                "正在备份并导入…"
-                            } else {
-                                "备份并导入"
-                            }),
-                    ),
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_import_modal(cx)))
+                                    .child(if panel.mihomo_done.is_some() { "关闭" } else { "取消" }),
+                            ),
+                    )
+                    .when(panel.mihomo_done.is_none(), |el| {
+                        el.child(
+                            h_flex()
+                                .id("import-modal-confirm")
+                                .test_support()
+                                .px_3p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(if can_import {
+                                    p.primary_bg()
+                                } else {
+                                    p.surface_subtle.into()
+                                })
+                                .text_color(if can_import {
+                                    p.accent_fg
+                                } else {
+                                    p.fg_muted
+                                })
+                                .when(can_import, |el| {
+                                    el.shadow(p.accent_shadows())
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.primary_bg_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_import_bundle(cx);
+                                        }))
+                                })
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if panel.importing {
+                                    spinning_icon("import-spinner", px(12.), p.fg_muted)
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(IconName::Check)
+                                        .size(px(12.))
+                                        .text_color(if can_import {
+                                            p.accent_fg
+                                        } else {
+                                            p.fg_muted
+                                        })
+                                        .into_any_element()
+                                })
+                                .child(if panel.importing {
+                                    "正在预检并导入…"
+                                } else {
+                                    "备份并导入"
+                                }),
+                        )
+                    }),
             );
 
         Some(
             div()
                 .id("import-modal-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))

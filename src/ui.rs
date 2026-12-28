@@ -1,7 +1,9 @@
+mod app_update;
 mod backups;
 mod dns;
 mod export;
 mod group_source;
+mod mihomo_core;
 mod routes;
 pub mod style;
 mod subscriptions;
@@ -13,9 +15,10 @@ use crate::surge::{
     HourlyTrafficReport, OverrideRule, PolicyGroup, ProcessTrafficBreakdown, RecentTrafficSnapshot,
     RouteExplain, RuleType, RuleUsageStat, SERVICE_BUNDLES, SurgeWorkspace, TrafficStatDb,
     TrafficSummary, TrafficWindow, build_rule_hits_index, display_process_name,
-    explain_domain_via_cli, fetch_dns_latency, fetch_external_resources_with_groups,
-    fetch_hourly_traffic, fetch_live_traffic_snapshot, fetch_process_host_breakdown,
-    fetch_rule_usage, fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
+    ensure_traffic_recorder, explain_domain_via_cli, fetch_dns_latency,
+    fetch_external_resources_with_groups, fetch_hourly_traffic, fetch_live_traffic_snapshot,
+    fetch_process_host_breakdown, fetch_rule_usage, fetch_traffic_dashboard,
+    fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
     has_surge_cli, list_backups, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
     test_policy_group_latency, update_external_resources,
 };
@@ -61,6 +64,7 @@ actions!(
         SwitchView6,
         SwitchView7,
         SwitchView8,
+        CheckUpdates,
     ]
 );
 
@@ -79,14 +83,26 @@ pub fn bind_keys(cx: &mut App) {
         }
     })
     .detach();
+    #[cfg(target_os = "macos")]
     cx.set_menus(vec![
         Menu::new("Surge Pilot").items([
+            MenuItem::action("检查更新与安装…", CheckUpdates),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("退出 Surge Pilot", Quit),
         ]),
         Menu::new("窗口").items([MenuItem::action("关闭窗口", CloseWindow)]),
     ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.set_menus(vec![
+        Menu::new("Surge Pilot").items([
+            MenuItem::action("检查更新与安装…", CheckUpdates),
+            MenuItem::action("退出 Surge Pilot", Quit),
+        ]),
+        Menu::new("窗口").items([MenuItem::action("关闭窗口", CloseWindow)]),
+    ]);
+
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -106,6 +122,28 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-6", SwitchView6, Some("SurgePilot")),
         KeyBinding::new("cmd-7", SwitchView7, Some("SurgePilot")),
         KeyBinding::new("cmd-8", SwitchView8, Some("SurgePilot")),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("alt-f4", Quit, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-k", FocusSearch, Some("SurgePilot")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("SurgePilot")),
+        KeyBinding::new("ctrl-n", NewRule, Some("SurgePilot")),
+        KeyBinding::new("ctrl-s", PublishChanges, Some("SurgePilot")),
+        KeyBinding::new("ctrl-z", UndoAction, Some("SurgePilot")),
+        KeyBinding::new("ctrl-i", ToggleInspector, Some("SurgePilot")),
+        KeyBinding::new("ctrl-shift-l", ToggleTheme, Some("SurgePilot")),
+        KeyBinding::new("escape", DismissOverlay, Some("SurgePilot")),
+        KeyBinding::new("ctrl-1", SwitchView1, Some("SurgePilot")),
+        KeyBinding::new("ctrl-2", SwitchView2, Some("SurgePilot")),
+        KeyBinding::new("ctrl-3", SwitchView3, Some("SurgePilot")),
+        KeyBinding::new("ctrl-4", SwitchView4, Some("SurgePilot")),
+        KeyBinding::new("ctrl-5", SwitchView5, Some("SurgePilot")),
+        KeyBinding::new("ctrl-6", SwitchView6, Some("SurgePilot")),
+        KeyBinding::new("ctrl-7", SwitchView7, Some("SurgePilot")),
+        KeyBinding::new("ctrl-8", SwitchView8, Some("SurgePilot")),
     ]);
 }
 
@@ -158,6 +196,8 @@ pub struct SurgePilotApp {
     backups_panel: backups::Panel,
     export_panel: export::Panel,
     import_panel: export::ImportPanel,
+    mihomo_core_panel: mihomo_core::MihomoCorePanel,
+    app_update_panel: app_update::AppUpdatePanel,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -262,6 +302,7 @@ pub struct SurgePilotApp {
 
 impl SurgePilotApp {
     pub fn new(workspace: SurgeWorkspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        ensure_traffic_recorder();
         sync_component_theme(false, Some(window), cx);
         let focus_handle = cx.focus_handle();
 
@@ -360,7 +401,10 @@ impl SurgePilotApp {
                 let text = this.search_input.read(cx).value();
                 let t = text.trim();
                 if !t.is_empty() {
-                    let looks_like_path = t.starts_with('/') || t.ends_with(".app/");
+                    let looks_like_path = t.starts_with('/')
+                        || t.ends_with(".app/")
+                        || t.contains('\\')
+                        || t.to_ascii_lowercase().ends_with(".exe");
                     if looks_like_path
                         || (!t.contains('.') && t.chars().next().is_some_and(|c| c.is_uppercase()))
                     {
@@ -416,7 +460,11 @@ impl SurgePilotApp {
                     this.composer_error = None;
                     let text = this.composer_value_input.read(cx).value();
                     let t = text.trim();
-                    if t.starts_with('/') || t.ends_with(".app/") {
+                    if t.starts_with('/')
+                        || t.ends_with(".app/")
+                        || t.contains('\\')
+                        || t.to_ascii_lowercase().ends_with(".exe")
+                    {
                         this.set_composer_type(RuleType::ProcessName, cx);
                     }
                     cx.notify();
@@ -491,6 +539,8 @@ impl SurgePilotApp {
             backups_panel,
             export_panel: export::Panel::new(),
             import_panel: export::ImportPanel::new(),
+            mihomo_core_panel: mihomo_core::MihomoCorePanel::new(window, cx),
+            app_update_panel: app_update::AppUpdatePanel::new(window, cx),
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -603,6 +653,7 @@ impl SurgePilotApp {
         };
         app.rebuild_render_caches();
         app.ensure_apps_scanned(cx);
+        app.startup_update_checks(cx);
         if app.active_view == ActiveView::Dns {
             app.ensure_dns_initial_diagnosis(cx);
         }
@@ -806,7 +857,7 @@ impl SurgePilotApp {
         let seq = self.live_poll_seq;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = this
                     .update(cx, |app, cx| {
                         if app.active_view != ActiveView::LiveTraffic
@@ -1273,18 +1324,7 @@ impl SurgePilotApp {
             cx.notify();
         }
         let task = cx.background_executor().spawn(async move {
-            (
-                fetch_live_traffic_snapshot(),
-                fetch_traffic_summary(),
-                fetch_traffic_stat_db(),
-                fetch_process_host_breakdown(),
-                fetch_hourly_traffic(),
-                if silent {
-                    Vec::new()
-                } else {
-                    fetch_rule_usage()
-                },
-            )
+            fetch_traffic_dashboard(!silent)
         });
         cx.spawn(async move |this, cx| {
             let (snapshot, summary, stat_db, breakdown, hourly, usage) = task.await;
@@ -1467,6 +1507,19 @@ impl SurgePilotApp {
     pub(super) fn copy_single_rule(&mut self, line: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(line));
         self.set_status("已复制单条规则语法到剪贴板", false, cx);
+    }
+
+    pub(super) fn copy_text_value(
+        &mut self,
+        label: &str,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        if value.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        self.set_status(format!("已复制{label}：{value}"), false, cx);
     }
 
     pub(super) fn copy_final_config(&mut self, cx: &mut Context<Self>) {
@@ -1986,13 +2039,16 @@ impl SurgePilotApp {
             .child(
                 v_flex()
                     .w_full()
-                    // Native traffic-light drag strip
+                    // Native traffic-light drag strip (macOS only; Windows has a native title bar
+                    // and HTCAPTION hit-testing prevents clicks on client content inside the area).
                     .child(
                         div()
                             .w_full()
                             .h(px(40.))
                             .flex_shrink_0()
-                            .window_control_area(WindowControlArea::Drag),
+                            .when(cfg!(target_os = "macos"), |el| {
+                                el.window_control_area(WindowControlArea::Drag)
+                            }),
                     )
                     // Brand header + Active Profile chip + Navigation
                     .child(
@@ -2005,7 +2061,9 @@ impl SurgePilotApp {
                                     .px_1()
                                     .items_center()
                                     .gap_2p5()
-                                    .window_control_area(WindowControlArea::Drag)
+                                    .when(cfg!(target_os = "macos"), |el| {
+                                        el.window_control_area(WindowControlArea::Drag)
+                                    })
                                     .child(
                                         img(self.app_icon.clone())
                                             .w(px(28.))
@@ -2029,10 +2087,42 @@ impl SurgePilotApp {
                                                             .child("Surge Pilot"),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_size(px(10.))
-                                                            .text_color(p.fg_muted)
-                                                            .child(format!("v{APP_VERSION}")),
+                                                        h_flex()
+                                                            .id("sb-version-update-btn")
+                                                            .test_support()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(p.accent_soft))
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.open_app_update_modal(window, cx);
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.))
+                                                                    .text_color(if self.app_update_panel.update_info.is_some() {
+                                                                        p.accent
+                                                                    } else {
+                                                                        p.fg_muted
+                                                                    })
+                                                                    .child(if self.app_update_panel.update_info.is_some() {
+                                                                        format!("v{APP_VERSION} 可更新")
+                                                                    } else {
+                                                                        format!("v{APP_VERSION}")
+                                                                    }),
+                                                            )
+                                                            .when(self.app_update_panel.update_info.is_some(), |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .w(px(5.))
+                                                                        .h(px(5.))
+                                                                        .rounded_full()
+                                                                        .bg(p.accent),
+                                                                )
+                                                            }),
                                                     ),
                                             )
                                             .child(
@@ -2620,7 +2710,11 @@ impl SurgePilotApp {
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
-            .window_control_area(WindowControlArea::Drag)
+            // On Windows an OS title bar is drawn, so keep the toolbar in the client area
+            // (HTCLIENT) — marking it Drag makes WM_NCHITTEST return HTCAPTION and breaks clicks.
+            .when(cfg!(target_os = "macos"), |el| {
+                el.window_control_area(WindowControlArea::Drag)
+            })
             // Left Breadcrumb
             .child(
                 h_flex()
@@ -3014,6 +3108,90 @@ impl SurgePilotApp {
                                 )
                                 .child("导入配置"),
                         )
+                        .when(crate::surge::is_mihomo_backend(), |el| {
+                            el.child(
+                                h_flex()
+                                    .id("tb-mihomo-core-btn")
+                                    .test_support()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .bg(p.surface)
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(p.fg_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_mihomo_core_modal(window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Inspector)
+                                            .size(px(12.))
+                                            .text_color(p.fg_muted),
+                                    )
+                                    .child("mihomo 内核"),
+                            )
+                        })
+                        .when(cfg!(target_os = "windows"), |el| {
+                            let has_update = self.app_update_panel.update_info.is_some();
+                            let checking = self.app_update_panel.checking;
+                            let label = if has_update {
+                                format!("更新到 {}", self.app_update_panel.latest_tag)
+                            } else if checking {
+                                "检查中…".to_string()
+                            } else {
+                                "检查更新".to_string()
+                            };
+                            el.child(
+                                h_flex()
+                                    .id("tb-check-update-btn")
+                                    .test_support()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if has_update { p.accent } else { p.border_strong })
+                                    .bg(if has_update { p.accent_soft } else { p.surface })
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(if has_update {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if has_update { p.accent } else { p.fg_secondary })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_app_update_modal(window, cx);
+                                    }))
+                                    .when(checking, |el| {
+                                        el.child(spinning_icon("tb-update-spin", px(12.), p.accent))
+                                    })
+                                    .when(!checking, |el| {
+                                        el.child(
+                                            Icon::new(IconName::RefreshCw)
+                                                .size(px(12.))
+                                                .text_color(if has_update { p.accent } else { p.fg_muted }),
+                                        )
+                                    })
+                                    .child(label)
+                                    .when(has_update, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(p.accent),
+                                        )
+                                    }),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .id("tb-final-export")
@@ -3227,7 +3405,11 @@ impl SurgePilotApp {
                                                     div()
                                                         .text_size(px(11.))
                                                         .text_color(p.fg_muted)
-                                                        .child("将自动备份原配置并通过 surge-cli 校验重载"),
+                                                        .child(if crate::surge::is_mihomo_backend() {
+                                                            "将自动备份原配置并通过 mihomo API 校验重载"
+                                                        } else {
+                                                            "将自动备份原配置并通过 surge-cli 校验重载"
+                                                        }),
                                                 )
                                             }),
                                     ),
@@ -3587,7 +3769,7 @@ impl SurgePilotApp {
 }
 
 impl Render for SurgePilotApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_mode(self.is_dark);
 
         let body: AnyElement = match self.active_view {
@@ -3619,7 +3801,9 @@ impl Render for SurgePilotApp {
         let readonly_banner = self.render_readonly_banner(p);
         let export_modal = self.render_export_modal(p, cx);
         let import_modal = self.render_import_modal(p, cx);
+        let mihomo_core_modal = self.render_mihomo_core_modal(p, cx);
         let group_source_modal = self.render_group_source_modal(p, cx);
+        let app_update_modal = self.render_app_update_modal(window, p, cx);
 
         h_flex()
             .key_context("SurgePilot")
@@ -3682,12 +3866,23 @@ impl Render for SurgePilotApp {
                     cx.notify();
                 }
             }))
+            .on_action(cx.listener(|this, _: &CheckUpdates, window, cx| {
+                this.open_app_update_modal(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
                 this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.group_source_modal.is_some() {
                     this.close_group_source_modal(cx);
+                    return;
+                }
+                if this.app_update_panel.open {
+                    this.close_app_update_modal(cx);
+                    return;
+                }
+                if this.mihomo_core_panel.open {
+                    this.close_mihomo_core_modal(cx);
                     return;
                 }
                 if this.import_panel.open {
@@ -3777,6 +3972,8 @@ impl Render for SurgePilotApp {
             )
             .children(export_modal)
             .children(import_modal)
+            .children(mihomo_core_modal)
             .children(group_source_modal)
+            .children(app_update_modal)
     }
 }

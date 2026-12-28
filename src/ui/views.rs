@@ -2079,7 +2079,7 @@ impl SurgePilotApp {
                                 px(6.),
                             ))
                             .child(if self.live_auto_refresh {
-                                "自动刷新 · 3s"
+                                "自动刷新 · 1s"
                             } else {
                                 "已暂停刷新"
                             }),
@@ -2232,6 +2232,8 @@ impl SurgePilotApp {
                                         .workspace
                                         .find_active_override(&hs.host, RuleType::DomainSuffix)
                                         .cloned();
+                                    let host_for_click = hs.host.clone();
+                                    let host_for_btn = hs.host.clone();
 
                                     let host_pills: Vec<_> = quick_groups
                                         .iter()
@@ -2323,16 +2325,63 @@ impl SurgePilotApp {
                                                 )
                                                 .child(
                                                     div()
+                                                        .id(SharedString::from(format!(
+                                                            "lt-host-copy-{a_idx}-{h_idx}"
+                                                        )))
+                                                        .test_support()
                                                         .text_size(px(12.5))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(p.fg)
+                                                        .cursor_pointer()
                                                         .truncate()
+                                                        .hover(move |s| {
+                                                            s.text_color(p.accent).underline()
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.copy_text_value(
+                                                                "域名",
+                                                                host_for_click.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
                                                         .child(hs.host.clone()),
                                                 )
                                                 .when_some(host_override, |el, r| {
                                                     let gcol = p.group_color(&r.group);
                                                     el.child(policy_badge(r.group, gcol, p))
-                                                }),
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "lt-host-copy-btn-{a_idx}-{h_idx}"
+                                                        )))
+                                                        .test_support()
+                                                        .w(px(22.))
+                                                        .h(px(22.))
+                                                        .rounded_md()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .text_color(p.fg_muted)
+                                                        .hover(move |s| {
+                                                            s.bg(p.accent_soft).text_color(p.accent)
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.copy_text_value(
+                                                                "域名",
+                                                                host_for_btn.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(
+                                                            Icon::new(IconName::Copy)
+                                                                .size(px(11.)),
+                                                        ),
+                                                ),
                                         )
                                         // Auto-fit bytes column (never clips Up/Down)
                                         .child(
@@ -2418,7 +2467,7 @@ impl SurgePilotApp {
                                             div()
                                                 .text_size(px(10.5))
                                                 .text_color(p.fg_muted)
-                                                .child("点击右侧策略标签可一键添加域名分流规则"),
+                                                .child("点击域名或复制图标可复制 · 点击右侧策略标签可一键添加分流规则"),
                                         ),
                                 )
                                 .children(host_rows)
@@ -2555,10 +2604,29 @@ impl SurgePilotApp {
                                                         .min_w_0()
                                                         .child(
                                                             div()
+                                                                .id(SharedString::from(format!(
+                                                                    "lt-proc-copy-{a_idx}"
+                                                                )))
+                                                                .test_support()
                                                                 .text_size(px(13.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(p.fg)
+                                                                .cursor_pointer()
                                                                 .truncate()
+                                                                .hover(move |s| {
+                                                                    s.text_color(p.accent).underline()
+                                                                })
+                                                                .on_click(cx.listener({
+                                                                    let proc_copy = app.process.clone();
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.copy_text_value(
+                                                                            "进程名",
+                                                                            proc_copy.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                }))
                                                                 .child(display_name.clone()),
                                                         )
                                                         .child(

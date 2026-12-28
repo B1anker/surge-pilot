@@ -1,0 +1,2 @@
+installer/*.iss text eol=crlf
+installer/*.isl -text

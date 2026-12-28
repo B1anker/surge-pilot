@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -607,6 +608,7 @@ fn export_bundle_from_dir_with_runtime(
         return Err(e);
     }
 
+    #[cfg(unix)]
     if !opts.redact_secrets {
         let _ = fs::set_permissions(&temp_zip, fs::Permissions::from_mode(0o600));
     }
@@ -709,7 +711,7 @@ fn open_zip_archive(zip_path: &Path) -> Result<zip::ZipArchive<fs::File>, String
 
 /// Decodes an entry's filename from raw bytes. macOS Info-ZIP `zip` stores raw UTF-8
 /// bytes without the UTF-8 flag; `ZipFile::name()` alone would misread those as CP437.
-fn decode_zip_entry_name(
+pub(crate) fn decode_zip_entry_name(
     raw: &[u8],
     fallback: zip::result::ZipResult<std::borrow::Cow<'_, str>>,
 ) -> String {
@@ -1418,12 +1420,14 @@ mod tests {
     }
 
     fn unzip_read(zip_path: &Path, entry: &str) -> String {
-        let out = Command::new("unzip")
-            .args(["-p", zip_path.to_str().unwrap(), entry])
-            .output()
-            .expect("unzip should work");
-        assert!(out.status.success(), "unzip failed for {entry}");
-        String::from_utf8(out.stdout).unwrap()
+        let file = fs::File::open(zip_path).expect("open zip file");
+        let mut archive = zip::ZipArchive::new(file).expect("valid zip archive");
+        let mut entry_file = archive
+            .by_name(entry)
+            .unwrap_or_else(|_| panic!("zip entry not found: {entry}"));
+        let mut buf = String::new();
+        entry_file.read_to_string(&mut buf).expect("read zip entry");
+        buf
     }
 
     #[test]
@@ -1467,8 +1471,11 @@ mod tests {
 
         assert_eq!(summary.file_count, 5);
         assert!(!summary.redacted);
-        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let main_conf = unzip_read(&dest, "profiles/AI - DNS Proxy.conf");
         assert!(main_conf.contains("password=supersecret"));
@@ -1832,6 +1839,7 @@ mod tests {
         assert!(!dst_profiles.path().join("?????????.conf").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn wildcard_characters_in_filenames_are_matched_literally() {
         let src = tempfile::tempdir().unwrap();
@@ -2077,6 +2085,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn import_reads_legacy_zip_with_utf8_filename_without_flag() {
         let src = tempfile::tempdir().unwrap();

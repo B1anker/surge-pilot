@@ -11,13 +11,13 @@ const SECRET_KEYS: &[&str] = &[
     "token",
 ];
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
 
 #[derive(Clone, Debug)]
 pub(super) struct Draft {
     path: PathBuf,
     previous: Option<Vec<u8>>,
     template: Vec<Slot>,
+    mihomo_template: Option<mihomo::yaml::MihomoRuleTemplate>,
     parent_profile: Option<(PathBuf, Vec<u8>)>,
     sources: Vec<(PathBuf, Option<Vec<u8>>)>,
 }
@@ -131,12 +131,64 @@ impl Draft {
                 path,
                 previous,
                 template,
+                mihomo_template: None,
                 parent_profile,
                 sources: vec![(profile, Some(raw)), (module, overlay)],
             },
             state,
         ))
     }
+
+    fn open_mihomo(config_path: &Path, root: &Path) -> io::Result<(Self, State)> {
+        if !config_path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "未找到 mihomo 配置文件 ({})，请先放入 config.yaml 或设置 MIHOMO_CONFIG_DIR",
+                    config_path.display()
+                ),
+            ));
+        }
+        let raw = fs::read(config_path)?;
+        let text = std::str::from_utf8(&raw).map_err(io::Error::other)?;
+        let tpl = mihomo::yaml::parse_mihomo_rules_template(text);
+        let baseline = tpl.baseline.clone();
+        let name = config_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("config");
+        let path = root.join(format!("{name}.draft.json"));
+        let previous = optional(&path)?;
+        let state = if let Some(bytes) = &previous {
+            let state: State = serde_json::from_slice(bytes)?;
+            if state.baseline != baseline {
+                return Err(io::Error::other("原 YAML 配置已变化，请先合并或清理草稿"));
+            }
+            state
+        } else {
+            State {
+                rules: baseline.clone(),
+                baseline,
+            }
+        };
+        Ok((
+            Self {
+                path,
+                previous,
+                template: Vec::new(),
+                mihomo_template: Some(tpl),
+                parent_profile: None,
+                sources: vec![(config_path.to_path_buf(), Some(raw))],
+            },
+            state,
+        ))
+    }
+
+    fn is_mihomo(&self) -> bool {
+        self.mihomo_template.is_some()
+    }
+
     fn check_parent(&self) -> io::Result<()> {
         if let Some((p, b)) = &self.parent_profile {
             if fs::read(p)? != *b {
@@ -160,10 +212,7 @@ impl Draft {
     }
     fn store(&mut self, bytes: Vec<u8>) -> io::Result<()> {
         let dir = self.path.parent().unwrap();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        crate::platform::create_private_dir(dir, true)?;
         let lock = fs::File::options()
             .create(true)
             .truncate(false)
@@ -189,6 +238,48 @@ impl Draft {
 }
 
 impl SurgeWorkspace {
+    pub(super) fn from_mihomo_config(
+        settings: &mihomo::MihomoSettings,
+        groups: Vec<PolicyGroup>,
+        root: &Path,
+        api_live: bool,
+    ) -> Self {
+        let config_path = settings.config_path();
+        let name = settings.profile_name();
+        let (draft, error, state) = match Draft::open_mihomo(&config_path, root) {
+            Ok((d, s)) => (Some(d), None, s),
+            Err(e) => (
+                None,
+                Some(format!("只读 · {e}")),
+                State {
+                    rules: vec![],
+                    baseline: vec![],
+                },
+            ),
+        };
+        let next_id = state
+            .rules
+            .iter()
+            .chain(&state.baseline)
+            .map(|r| r.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let has_draft_json = root.join(format!("{name}.draft.json")).exists();
+        let is_draft_mode = !(error.is_none() && api_live && !has_draft_json);
+        Self {
+            active_profile_name: name,
+            is_draft_mode,
+            draft,
+            error,
+            groups,
+            baseline_rules: state.baseline,
+            rules: state.rules,
+            next_id,
+            history: vec![],
+        }
+    }
+
     pub(super) fn from_profile(
         name: String,
         groups: Vec<PolicyGroup>,
@@ -253,6 +344,19 @@ impl SurgeWorkspace {
         d.store(bytes).map_err(|e| e.to_string())
     }
     pub fn render_rules(&self, redact: bool) -> String {
+        if let Some(d) = &self.draft {
+            if let Some(tpl) = &d.mihomo_template {
+                let mut lines = vec!["rules:".to_string()];
+                lines.extend(mihomo::yaml::render_mihomo_rules_body(
+                    tpl,
+                    self.baseline_rules.len(),
+                    &self.rules,
+                    redact,
+                    false,
+                ));
+                return lines.join("\n") + "\n";
+            }
+        }
         self.render_sections(redact, false)
     }
     fn render_sections(&self, redact: bool, live: bool) -> String {
@@ -335,6 +439,20 @@ impl SurgeWorkspace {
         let Ok(main_text) = std::str::from_utf8(main_bytes) else {
             return String::new();
         };
+        if let Some(tpl) = &d.mihomo_template {
+            let rendered = mihomo::yaml::splice_mihomo_rules(
+                main_text,
+                tpl,
+                self.baseline_rules.len(),
+                &self.rules,
+                true,
+            );
+            return if redact {
+                mihomo::yaml::mask_mihomo_yaml(&rendered)
+            } else {
+                rendered
+            };
+        }
         let merged = self.render_sections(false, true);
         let (overlay, main_rules) = merged
             .strip_prefix("[Rule]\n")
