@@ -388,6 +388,7 @@ fn chrono_lite_now() -> String {
         .unwrap_or_default()
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn normalized_dir_key(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let mut s = abs.to_string_lossy().replace('/', "\\");
@@ -404,6 +405,7 @@ fn normalized_dir_key(path: &Path) -> String {
 }
 
 /// True when `cmd` launches mihomo against our exact `config_dir` (`-d "<dir>"` or path mention).
+#[cfg(any(target_os = "windows", test))]
 fn command_uses_config_dir(cmd: &str, config_dir: &Path) -> bool {
     let key = normalized_dir_key(config_dir);
     if key.len() < 5 || cmd.trim().is_empty() {
@@ -420,6 +422,7 @@ fn command_uses_config_dir(cmd: &str, config_dir: &Path) -> bool {
     norm_cmd.contains(&norm_key)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_mihomo_name(name_or_cmd: &str) -> bool {
     let lower = name_or_cmd.to_ascii_lowercase();
     lower.contains("mihomo") && !lower.contains("flclash")
