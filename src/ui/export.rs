@@ -101,6 +101,12 @@ impl SurgePilotApp {
             return;
         }
         self.export_panel.open = false;
+        // Open the import modal right away so the user gets immediate in-app feedback even while
+        // the native file dialog is opening (or if it fails to open).
+        self.import_panel.open = true;
+        self.import_panel.mihomo_done = None;
+        self.import_panel.error = None;
+        cx.notify();
         let is_mihomo = crate::surge::is_mihomo_backend();
         let prompt_text = if is_mihomo {
             "选择 Surge 导出包 (.zip)、Surge 配置 (.conf) 或 mihomo 配置 (.yaml)"
@@ -121,7 +127,10 @@ impl SurgePilotApp {
                 Ok(Ok(None)) | Err(_) => None,
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |app, cx| {
-                        app.set_status(format!("打开文件选择器失败: {e}"), true, cx);
+                        app.import_panel.open = true;
+                        app.import_panel.loading = false;
+                        app.import_panel.error = Some(format!("打开文件选择器失败: {e}"));
+                        cx.notify();
                     });
                     return;
                 }
@@ -1667,7 +1676,64 @@ impl SurgePilotApp {
                 )
                 .into_any_element()
         } else {
-            div().into_any_element()
+            let idle_hint = if is_mihomo_view {
+                "点击下方按钮选择要导入的文件，或直接将 .zip / .conf / .yaml 路径交给文件对话框。选择后会先解析预览并执行 mihomo -t 预检，确认无误后再写入。"
+            } else {
+                "点击下方按钮选择要恢复的 Surge Pilot 导出包（.zip），读取后会先展示包含的文件清单，确认后再备份并恢复。"
+            };
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_6()
+                .rounded_lg()
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface_subtle)
+                .child(
+                    Icon::new(IconName::FolderOpen)
+                        .size(px(26.))
+                        .text_color(p.accent),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg)
+                        .child("选择要导入的配置文件"),
+                )
+                .child(
+                    div()
+                        .max_w(px(440.))
+                        .text_xs()
+                        .text_color(p.fg_muted)
+                        .text_center()
+                        .whitespace_normal()
+                        .child(idle_hint),
+                )
+                .child(
+                    h_flex()
+                        .id("import-pick-file")
+                        .test_support()
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(p.primary_bg())
+                        .text_color(p.accent_fg)
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.primary_bg_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_import_picker(cx);
+                        }))
+                        .child(Icon::new(IconName::FolderOpen).size(px(12.)).text_color(p.accent_fg))
+                        .child("选择文件…"),
+                )
+                .into_any_element()
         };
 
         let modal = card(p)
