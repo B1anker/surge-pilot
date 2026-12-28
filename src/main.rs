@@ -10,9 +10,49 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--convert-surge") {
         let Some(src) = args.get(pos + 1) else {
-            eprintln!("用法: surge-pilot --convert-surge <surge.conf> [output.yaml]");
+            eprintln!("用法: surge-pilot --convert-surge <surge.conf 或 export.zip> [output.yaml]");
             std::process::exit(2);
         };
+        if src.to_ascii_lowercase().ends_with(".zip") {
+            match args.get(pos + 2) {
+                Some(dst) => match surge::mihomo::import::convert_bundle_to_output(
+                    std::path::Path::new(src),
+                    std::path::Path::new(dst),
+                ) {
+                    Ok((providers, warnings)) => {
+                        println!("已从导出包转换 mihomo 配置: {dst}（含 {providers} 个本地节点列表 provider）");
+                        for w in warnings {
+                            eprintln!("[提醒] {w}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("转换导出包失败: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => {
+                    let tmp = std::env::temp_dir().join("surge-pilot-preview-mihomo");
+                    let cfg = tmp.join("config.yaml");
+                    match surge::mihomo::import::inspect_mihomo_import_for_preview(
+                        std::path::Path::new(src),
+                        &cfg,
+                        &tmp,
+                    ) {
+                        Ok((yaml, warnings)) => {
+                            print!("{yaml}");
+                            for w in warnings {
+                                eprintln!("[提醒] {w}");
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("转换导出包失败: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let input = match std::fs::read_to_string(src) {
             Ok(s) => s,
             Err(e) => {

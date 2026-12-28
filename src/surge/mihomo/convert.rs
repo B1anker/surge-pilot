@@ -33,6 +33,19 @@ struct ParsedGroup {
     interval: Option<u64>,
 }
 
+/// Converts a Surge external proxy list (`Name = ss, server, port, ...` per line)
+/// into a mihomo `proxy-provider` YAML document (`proxies: [...]`).
+pub fn convert_surge_proxy_list_to_provider_yaml(list_text: &str) -> String {
+    let mut parsed = ParsedSurge::default();
+    for raw in list_text.lines() {
+        parse_proxy_line(raw.trim(), &mut parsed);
+    }
+    if parsed.manual_proxies.is_empty() {
+        return "proxies: []\n".to_string();
+    }
+    format!("proxies:\n{}\n", parsed.manual_proxies.join("\n"))
+}
+
 /// Converts a Surge `.conf` (such as an exported Final Config from Surge Pilot)
 /// into a clean, comment-preserving Windows mihomo / FlClash `config.yaml`.
 pub fn convert_surge_to_mihomo_yaml(surge_text: &str) -> String {
@@ -255,7 +268,7 @@ fn parse_group_line(line: &str, out: &mut ParsedSurge) {
     });
 }
 
-fn map_macos_process_to_windows(raw: &str) -> Option<String> {
+pub(crate) fn map_macos_process_to_windows(raw: &str) -> Option<String> {
     let clean = raw.trim().trim_matches('"');
     let lower = clean.to_ascii_lowercase();
 
