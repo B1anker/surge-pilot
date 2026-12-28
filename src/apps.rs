@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -443,7 +443,7 @@ pub fn discover_installed_apps() -> Vec<InstalledApp> {
         scan_windows_exe_dir(&root, 0, &mut found);
     }
     // Also include currently running user processes so portable/custom-path tools (e.g. SunBrowser.exe, claude.exe) appear.
-    if let Ok(out) = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() {
+    if let Ok(out) = crate::platform::quiet_command("tasklist").args(["/FO", "CSV", "/NH"]).output() {
         if out.status.success() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             found.extend(parse_tasklist_csv(&stdout));

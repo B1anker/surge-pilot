@@ -1,1 +1,2 @@
-scripts/Install.cmd text eol=crlf
+installer/*.iss text eol=crlf
+installer/*.isl -text
