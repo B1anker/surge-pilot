@@ -50,14 +50,14 @@ pub fn render_task_action_ps(enable: bool, user: &str, vbs_path: &Path, work_dir
     let result = escape_ps_single(&clean_win_arg(result_file));
     if !enable {
         return format!(
-            "$ErrorActionPreference='Stop'; try {{ Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false -ErrorAction SilentlyContinue; 'OK' | Out-File -FilePath '{result}' -Encoding utf8 }} catch {{ ('ERR: ' + $_.Exception.Message) | Out-File -FilePath '{result}' -Encoding utf8 }}"
+            "$ErrorActionPreference='Stop'; try {{ if (Get-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue) {{ Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false -ErrorAction Stop }}; Start-Sleep -Milliseconds 300; if (Get-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue) {{ throw 'Scheduled task still exists after unregister' }}; 'OK' | Out-File -FilePath '{result}' -Encoding utf8; exit 0 }} catch {{ ('ERR: ' + $_.Exception.Message) | Out-File -FilePath '{result}' -Encoding utf8; exit 1 }}"
         );
     }
     let vbs = escape_ps_single(&clean_win_arg(vbs_path));
     let wd = escape_ps_single(&clean_win_arg(work_dir));
     let user_esc = escape_ps_single(user);
     format!(
-        "$ErrorActionPreference='Stop'; try {{ $a = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B \"{vbs}\"' -WorkingDirectory '{wd}'; $t = New-ScheduledTaskTrigger -AtLogOn -User '{user_esc}'; $p = New-ScheduledTaskPrincipal -UserId '{user_esc}' -LogonType Interactive -RunLevel Highest; $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName '{task}' -Action $a -Trigger $t -Principal $p -Settings $s -Description 'Surge Pilot standalone mihomo (TUN autostart)' -Force | Out-Null; 'OK' | Out-File -FilePath '{result}' -Encoding utf8 }} catch {{ ('ERR: ' + $_.Exception.Message) | Out-File -FilePath '{result}' -Encoding utf8 }}"
+        "$ErrorActionPreference='Stop'; try {{ $a = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B \"{vbs}\"' -WorkingDirectory '{wd}'; $t = New-ScheduledTaskTrigger -AtLogOn -User '{user_esc}'; $p = New-ScheduledTaskPrincipal -UserId '{user_esc}' -LogonType Interactive -RunLevel Highest; $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName '{task}' -Action $a -Trigger $t -Principal $p -Settings $s -Description 'Surge Pilot standalone mihomo (TUN autostart)' -Force | Out-Null; 'OK' | Out-File -FilePath '{result}' -Encoding utf8; exit 0 }} catch {{ ('ERR: ' + $_.Exception.Message) | Out-File -FilePath '{result}' -Encoding utf8; exit 1 }}"
     )
 }
 
@@ -234,19 +234,36 @@ mod win {
         };
 
         if is_elevated() {
-            run_attempt(true)?;
+            run_attempt(false)?;
         } else {
-            match run_attempt(false) {
-                Ok(()) => {}
-                Err(_) => run_attempt(true)?,
-            }
+            run_attempt(true)?;
         }
 
-        let raw = fs::read_to_string(&result_file)
-            .map_err(|e| format!("未能读取自启任务执行结果（可能取消了 UAC 提权）: {e}"))?;
+        let raw = match fs::read_to_string(&result_file) {
+            Ok(raw) => raw,
+            Err(e) => {
+                if is_tun_autostart_enabled() != enable {
+                    return Err(format!("未能读取自启任务执行结果（可能取消了 UAC 提权）: {e}"));
+                }
+                String::from("OK")
+            }
+        };
         let text = raw.trim_start_matches('\u{feff}').trim().to_string();
         let _ = fs::remove_file(&result_file);
 
+        if text != "OK" {
+            return Err(format!(
+                "开机自启设置失败：{}（任务计划变更需要管理员权限，请在弹出的 UAC 窗口点「是」）",
+                text.strip_prefix("ERR: ").unwrap_or(&text)
+            ));
+        }
+        if is_tun_autostart_enabled() != enable {
+            return Err(if enable {
+                "计划任务已执行但系统中未查到自启任务，未开启成功".to_string()
+            } else {
+                "计划任务已执行但自启任务仍然存在（权限不足），未关闭成功".to_string()
+            });
+        }
         if text == "OK" {
             if enable {
                 Ok(format!(
@@ -409,6 +426,22 @@ mod tests {
         assert!(ps.contains("RunLevel Highest"));
         assert!(ps.contains("PC\\alice"));
         assert!(ps.contains(&TUN_AUTOSTART_TASK_NAME));
+    }
+
+    #[test]
+    fn task_ps_scripts_verify_result_and_exit_codes() {
+        let vbs = std::path::Path::new("C:\\cfg\\run.vbs");
+        let wd = std::path::Path::new("C:\\cfg");
+        let rf = std::path::Path::new("C:\\cfg\\res.txt");
+        let on = render_task_action_ps(true, "u", vbs, wd, rf);
+        assert!(on.contains("Register-ScheduledTask"));
+        assert!(on.contains("exit 0") && on.contains("exit 1"));
+        let off = render_task_action_ps(false, "u", vbs, wd, rf);
+        assert!(off.contains("Unregister-ScheduledTask -TaskName"));
+        assert!(off.contains("-ErrorAction Stop"));
+        assert!(off.contains("Confirm:$false -ErrorAction Stop"));
+        assert!(off.contains("Scheduled task still exists"));
+        assert!(off.contains("exit 0") && off.contains("exit 1"));
     }
 
     #[test]
