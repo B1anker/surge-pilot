@@ -1,4 +1,5 @@
 pub mod backups;
+pub mod desktop;
 pub mod export;
 pub mod group_source;
 pub mod hosts;

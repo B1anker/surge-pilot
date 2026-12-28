@@ -14,6 +14,7 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Copy-Item "target/release/surge-pilot.exe" "$outDir/surge-pilot.exe"
 Copy-Item "docs/windows-mihomo.md" "$outDir/README-Windows.md"
 Copy-Item "assets/AppIcon.ico" "$outDir/AppIcon.ico"
+Copy-Item "scripts/Install.cmd" "$outDir/Install.cmd"
 
 $zipPath = "target/Surge-Pilot-$version-windows-x86_64.zip"
 Compress-Archive -Path "$outDir/*" -DestinationPath $zipPath -Force

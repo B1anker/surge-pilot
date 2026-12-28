@@ -6,6 +6,38 @@ macOS 上默认继续使用本机 `surge-cli`；如需在 macOS 上测试或切�
 
 ---
 
+## 0. 下载、解压、运行与自动更新（Windows）
+
+从 GitHub Releases 下载 `Surge-Pilot-<版本>-windows-x86_64.zip` 后解压，压缩包内包含：
+
+| 文件 | 作用 |
+| --- | --- |
+| `surge-pilot.exe` | 主程序（已内嵌图标）。**直接双击即可运行**，无需安装，**不会弹出黑色命令行窗口**，也不需要先打开 PowerShell / CMD |
+| `Install.cmd`（可选） | 双击即可一键安装到 `%LOCALAPPDATA%\Programs\Surge Pilot`，创建「桌面」和「开始菜单」快捷方式（无需管理员权限），装完自动启动 |
+| `README-Windows.md` | 本文档 |
+| `AppIcon.ico` | 备用图标文件（exe 内已内嵌，快捷方式直接使用 exe 内图标） |
+
+### 运行方式三选一
+1. **绿色直接运行**：把解压后的文件夹放在任意位置，双击 `surge-pilot.exe`。`AppIcon.ico` 与 `Install.cmd` 不删也不影响运行。
+2. **双击 `Install.cmd` 安装**：适合解压出来想一劳永逸的用户。脚本把 exe 复制到 `%LOCALAPPDATA%\Programs\Surge Pilot`、生成桌面和开始菜单快捷方式并启动安装版。
+3. **应用内安装（可自选盘符/目录）**：打开 Surge Pilot → 点击**左上角 `Surge Pilot` 旁边的版本号**（如 `v0.3.4`），或菜单「检查更新与安装…」→ 在「安装位置」卡片里：
+   - 默认路径为 `%LOCALAPPDATA%\Programs\Surge Pilot`（C 盘当前用户目录，**免管理员权限**）。可直接改输入框，或点 **「浏览」** 选其他目录（如 `D:\surge-pilot`、`D:\Apps\Surge Pilot`），点「默认」恢复默认路径；
+   - 点 **「安装到此目录」**：复制程序到所选目录、桌面和开始菜单快捷方式改指向新位置，并自动从新目录启动、关闭旧窗口（旧目录里多余的旧 exe 可自行删除）。若当前已在该目录运行，按钮变为 **「创建快捷方式」**，只刷新快捷方式。
+
+> 首次运行未签名的 exe 若出现 Windows SmartScreen 提示，点「更多信息」→「仍要运行」即可。应用只依赖系统自带 DLL（无需安装 VC++ 运行库或 WebView2）。
+
+### 自动更新
+- 应用启动时会在后台自动检查 GitHub Releases（每 12 小时最多一次），发现新版本时左下角版本号会变成蓝色 `vX.Y.Z 可更新` 并带圆点提示。
+- 点击左上角版本号，或顶部应用菜单的「检查更新与安装…」，在「版本更新」卡片里点「检查更新」→「下载更新」→「重启更新到 vX.Y.Z」。
+- 下载使用 HTTPS，并校验文件大小与 GitHub 返回的 **SHA-256 摘要**，校验不一致会直接丢弃，不会替换程序。
+- 重启更新只替换 Surge Pilot 界面程序，**不会停止正在运行的独立 mihomo 内核，也不会中断代理或 TUN 网络**。
+- macOS 版本继续使用 Homebrew 更新，不受此功能影响。
+
+### 可选的命令行参数（普通使用完全不需要终端）
+- `--convert-surge <surge.conf 或 export.zip> [output.yaml]`：转换 Surge 配置为 mihomo YAML
+- `--check-live`：只读检查 mihomo API 与配置状态
+- `--self-update-check` / `--self-update-stage <dir>`：检查更新 / 仅下载并校验暂存更新包（不替换程序）
+
 ## 1. 一键把现有 Surge 配置转换为 Windows mihomo 配置
 
 如果你已有 macOS 的 `surge.conf`（例如从 Surge Pilot 的「最终配置」导出），可直接转换：
