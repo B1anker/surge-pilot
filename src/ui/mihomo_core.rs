@@ -1,6 +1,7 @@
 use super::style::{Palette, card, spinning_icon};
 use super::*;
 use crate::surge::mihomo::{self, MihomoSettings, autostart, core};
+use gpui_kit::component::switch::Switch;
 
 pub(super) struct MihomoCorePanel {
     pub open: bool,
@@ -139,24 +140,6 @@ impl SurgePilotApp {
         self.dns.reload_from_disk();
     }
 
-    pub(super) fn save_mihomo_core_settings_only(&mut self, cx: &mut Context<Self>) {
-        let s = self.mihomo_settings_from_inputs(cx);
-        match mihomo::save_settings(&s) {
-            Ok(()) => {
-                self.mihomo_core_panel.error = None;
-                self.mihomo_core_panel.note = Some(format!(
-                    "设置已保存 · 配置目录 {} · 目标文件 {}",
-                    s.config_dir_path().display(),
-                    s.config_path().display()
-                ));
-                self.set_status("mihomo 内核设置已保存", false, cx);
-            }
-            Err(e) => {
-                self.mihomo_core_panel.error = Some(format!("保存设置失败: {e}"));
-            }
-        }
-        cx.notify();
-    }
 
     pub(super) fn test_mihomo_core_connection(&mut self, cx: &mut Context<Self>) {
         if self.mihomo_core_panel.busy {
@@ -338,10 +321,13 @@ impl SurgePilotApp {
 
         let bg = cx.background_executor().clone();
         let task = bg.spawn(async move {
-            let core_path = match core::find_core_binary() {
-                Some(p) => p,
-                None if enable => core::download_official_core(&s.config_dir_path())?,
-                None => return Err("未找到 mihomo 内核路径".to_string()),
+            let core_path = if enable {
+                match core::find_core_binary() {
+                    Some(p) => p,
+                    None => core::download_official_core(&s.config_dir_path())?,
+                }
+            } else {
+                core::find_core_binary().unwrap_or_else(|| s.config_dir_path().join("mihomo.exe"))
             };
             let config_path = s.config_path();
             if enable {
@@ -416,16 +402,27 @@ impl SurgePilotApp {
         let current_cfg = mihomo::load_settings().config_path();
         let core_found = core::find_core_binary();
 
-        let field = |label: &str, hint: String, input: &Entity<InputState>| -> gpui_kit::AnyElement {
+        let field = |label: &str,
+                     hint: String,
+                     input: &Entity<InputState>,
+                     action: Option<gpui_kit::AnyElement>|
+         -> gpui_kit::AnyElement {
             v_flex()
                 .w_full()
                 .gap_1()
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.fg)
-                        .child(label.to_string()),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(label.to_string()),
+                        )
+                        .children(action),
                 )
                 .child(
                     h_flex()
@@ -473,6 +470,27 @@ impl SurgePilotApp {
                 .when(!panel.busy, |el| {
                     el.cursor_pointer()
                         .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+                })
+                .child(label)
+                .into_any_element()
+        };
+
+        let link_btn = |id: &'static str,
+                        label: &'static str,
+                        handler: fn(&mut Self, &mut Context<Self>)|
+         -> gpui_kit::AnyElement {
+            div()
+                .id(id)
+                .test_support()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(p.accent)
+                .when(!panel.busy, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(p.accent_soft))
                         .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
                 })
                 .child(label)
@@ -580,28 +598,26 @@ impl SurgePilotApp {
                     )
                     .child(
                         h_flex()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(if panel.autostart_enabled {
-                                p.accent
-                            } else {
-                                p.surface
-                            })
-                            .border_1()
-                            .border_color(if panel.autostart_enabled {
-                                p.accent
-                            } else {
-                                p.border_strong
-                            })
                             .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(if panel.autostart_enabled {
-                                p.accent_fg
-                            } else {
-                                p.fg_secondary
-                            })
-                            .child(if panel.autostart_enabled { "已开启" } else { "未开启" }),
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Switch::new("mihomo-core-autostart-switch")
+                                    .checked(panel.autostart_enabled)
+                                    .color(p.accent)
+                                    .accessibility_label("开机自启 mihomo"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if panel.autostart_enabled {
+                                        p.accent
+                                    } else {
+                                        p.fg_secondary
+                                    })
+                                    .child(if panel.autostart_enabled { "已开启" } else { "未开启" }),
+                            ),
                     ),
             )
             .child(
@@ -620,9 +636,14 @@ impl SurgePilotApp {
                                 if let Some(found) = &core_found {
                                     format!("已探测到：{}", found.display())
                                 } else {
-                                    "未自动探测到 mihomo.exe：可点下方「下载内核」获取官方版本，或执行 winget install --id MetaCubeX.Mihomo".to_string()
+                                    "未自动探测到 mihomo.exe：可点右侧「下载内核」获取官方版本，或执行 winget install --id MetaCubeX.Mihomo".to_string()
                                 },
                                 &panel.core_input,
+                                Some(link_btn(
+                                    "mihomo-core-download",
+                                    "下载内核",
+                                    Self::download_mihomo_core_now,
+                                )),
                             ))
                             .child(
                                 h_flex()
@@ -637,6 +658,7 @@ impl SurgePilotApp {
                                                 "External Controller API 地址",
                                                 "默认 127.0.0.1:9090，需与配置一致".to_string(),
                                                 &panel.api_input,
+                                                None,
                                             )),
                                     )
                                     .child(
@@ -647,6 +669,7 @@ impl SurgePilotApp {
                                                 "API 密钥（secret）",
                                                 "独立托管默认留空，导入 YAML 自动沿用".to_string(),
                                                 &panel.secret_input,
+                                                None,
                                             )),
                                     ),
                             )
@@ -663,6 +686,11 @@ impl SurgePilotApp {
                                                 "配置目录（config_dir）",
                                                 "策略与规则缓存写入此目录".to_string(),
                                                 &panel.dir_input,
+                                                Some(link_btn(
+                                                    "mihomo-core-open-dir",
+                                                    "打开目录",
+                                                    Self::open_mihomo_config_folder,
+                                                )),
                                             )),
                                     )
                                     .child(
@@ -673,6 +701,7 @@ impl SurgePilotApp {
                                                 "配置文件名",
                                                 "当前文件名".to_string(),
                                                 &panel.file_input,
+                                                None,
                                             )),
                                     ),
                             )
@@ -723,51 +752,19 @@ impl SurgePilotApp {
                 )
             })
             .child(
-                v_flex()
+                h_flex()
                     .w_full()
                     .pt_1()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
+                    .child(secondary_btn(
+                        "mihomo-core-test",
+                        "保存并测试连接",
+                        Self::test_mihomo_core_connection,
+                    ))
                     .child(
                         h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(secondary_btn(
-                                        "mihomo-core-test",
-                                        "保存并测试连接",
-                                        Self::test_mihomo_core_connection,
-                                    ))
-                                    .child(secondary_btn(
-                                        "mihomo-core-save",
-                                        "仅保存设置",
-                                        Self::save_mihomo_core_settings_only,
-                                    )),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(secondary_btn(
-                                        "mihomo-core-download",
-                                        "下载内核",
-                                        Self::download_mihomo_core_now,
-                                    ))
-                                    .child(secondary_btn(
-                                        "mihomo-core-open-dir",
-                                        "打开目录",
-                                        Self::open_mihomo_config_folder,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
                             .items_center()
                             .gap_2()
                             .child(secondary_btn(
