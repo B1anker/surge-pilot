@@ -940,10 +940,10 @@ fn expand_includes(
             let target = rest.trim().trim_matches('"');
             if target.starts_with("http://") || target.starts_with("https://") {
                 match section.as_str() {
-                    // Remote [Proxy] include becomes a native http proxy-provider in convert.rs
-                    // so subscription updates keep working via mihomo's own updater.
-                    "[proxy]" => out.push(trimmed.to_string()),
-                    "[proxy group]" | "[rule]" | "[host]" => {
+                    // Inline-expand remote [Proxy] includes into top-level proxies just like
+                    // Surge: Surge groups commonly reference specific node names from the
+                    // subscription by name, which only resolve when they are explicit proxies.
+                    "[proxy]" | "[proxy group]" | "[rule]" | "[host]" => {
                         let label = redact_url_label(target);
                         if !remote_urls.contains(target) && remote_urls.len() >= MAX_REMOTE_INCLUDES_PER_RUN {
                             warnings.push(format!(
@@ -1000,8 +1000,13 @@ fn expand_includes(
                                 }
                             }
                             Err(e) => {
+                                let hint = if e.contains("HTTP 401") || e.contains("HTTP 403") {
+                                    "（链接中的 token 被订阅站拒绝或已过期，请到机场后台重新复制最新链接）"
+                                } else {
+                                    ""
+                                };
                                 warnings.push(format!(
-                                    "远程 #!include（{label}）无法展开：{e}；对应 {} 部分已跳过",
+                                    "远程 #!include（{label}）无法展开：{e}{hint}；对应 {} 部分已跳过",
                                     canonical_section_title(&section)
                                 ));
                             }
@@ -1070,7 +1075,7 @@ fn section_key_normalized(raw_header: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Extracts lines belonging to `section_lower` (`[proxy group]`, `[rule]`, `[host]`) from
+/// Extracts lines belonging to `section_lower` (`[proxy]`, `[proxy group]`, `[rule]`, `[host]`) from
 /// either a full Surge `.conf` download (with `[Section]` headers) or a bare rule/group/host list.
 fn extract_remote_section_lines(body: &str, section_lower: &str) -> Vec<String> {
     let want_key = section_key_normalized(section_lower);
@@ -1103,7 +1108,7 @@ fn extract_remote_section_lines(body: &str, section_lower: &str) -> Vec<String> 
                     out.push(trimmed.to_string());
                 }
             }
-        } else if section_lower == "[proxy group]" {
+        } else if section_lower == "[proxy group]" || section_lower == "[proxy]" {
             if trimmed.starts_with('#') || !trimmed.contains('=') {
                 continue;
             }
@@ -1543,6 +1548,7 @@ Main = select, include-all-proxies=true
 #!include https://airport.example.com/sub?token=supersecret&target=surge
 #!include https://rules.example.com/list.txt
 DOMAIN-SUFFIX,example.org,DIRECT
+IN-PORT,6153,"Main"
 
 [Host]
 #!include https://airport.example.com/sub?token=supersecret&target=surge
@@ -1560,7 +1566,7 @@ foo.local = 10.0.0.1
             if url.starts_with("https://rules.example.com/") {
                 return Ok("DOMAIN-SUFFIX,from-bare-list.example,Main\n# comment\n".to_string());
             }
-            Ok("[Proxy Group]\nFromRemote = select, DIRECT\n\n[Rule]\nDOMAIN-SUFFIX,from-conf.example,FromRemote\n\n[Host]\n*.corp.example = server:10.1.1.1\ninvalid_general = value\n".to_string())
+            Ok("[Proxy]\nhk1 = ss, 1.2.3.4, 8388, encrypt-method=aes-256-gcm, password=nodepw, udp-relay=true\n\n[Proxy Group]\nFromRemote = select, hk1\n\n[Rule]\nDOMAIN-SUFFIX,from-conf.example,FromRemote\n\n[Host]\n*.corp.example = server:10.1.1.1\ninvalid_general = value\n".to_string())
         };
 
         let plan = inspect_mihomo_import_inner(
@@ -1573,14 +1579,20 @@ foo.local = 10.0.0.1
         )
         .unwrap();
 
-        // [Proxy] include becomes an http proxy-provider (not inlined)
-        assert!(plan.yaml_text.contains("proxy-providers:"));
-        assert!(plan.yaml_text.contains("airport.example.com"));
+        // Remote [Proxy] include is inlined into top-level proxies (Surge semantics)
+        assert!(plan.yaml_text.contains("proxies:"), "yaml was:\n{}", plan.yaml_text);
+        assert!(plan.yaml_text.contains("hk1"), "yaml was:\n{}", plan.yaml_text);
+        assert!(plan.yaml_text.contains("password: 'nodepw'") || plan.yaml_text.contains("password: nodepw"));
+        assert!(!plan.yaml_text.contains("airport.example.com"), "inlined URL must not linger as provider: {}", plan.yaml_text);
+        // Main group include-all-proxies picks up inlined manual proxy names explicitly
+        assert!(plan.yaml_text.contains("- Main\n") || plan.yaml_text.contains("name: 'Main'") || plan.yaml_text.contains("name: Main"));
+        assert!(plan.yaml_text.contains("- hk1"), "include-all-proxies should list inlined node: {}", plan.yaml_text);
         // [Proxy Group] and [Rule] and [Host] remote content inlined
         assert!(plan.yaml_text.contains("FromRemote"), "yaml was:\n{}", plan.yaml_text);
         assert!(plan.yaml_text.contains("from-conf.example"));
         assert!(plan.yaml_text.contains("from-bare-list.example"));
         assert!(plan.yaml_text.contains("example.org"));
+        assert!(plan.yaml_text.contains("IN-PORT,6153,Main"), "quoted rule policy should be unquoted: {}", plan.yaml_text);
         assert!(plan.yaml_text.contains("corp.example"));
         assert!(!plan.yaml_text.contains("invalid_general"));
         // No token leaked into warnings

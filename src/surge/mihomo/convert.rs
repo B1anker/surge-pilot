@@ -15,6 +15,7 @@ struct ParsedSurge {
     always_real_ip: Vec<String>,
     proxy_test_url: String,
     manual_proxies: Vec<String>,
+    manual_proxy_names: Vec<String>,
     proxy_includes: Vec<String>,
     proxy_groups: Vec<ParsedGroup>,
     rules: Vec<String>,
@@ -162,6 +163,8 @@ fn parse_proxy_line(line: &str, out: &mut ParsedSurge) {
         }
     }
 
+    let before_len = out.manual_proxies.len();
+
     match proto.as_str() {
         "ss" => {
             let cipher = kv
@@ -204,13 +207,17 @@ fn parse_proxy_line(line: &str, out: &mut ParsedSurge) {
         }
         _ => {}
     }
+    if out.manual_proxies.len() > before_len {
+        out.manual_proxy_names.push(name.to_string());
+    }
 }
 
 fn rewrite_surge_sub_to_clash(raw: &str) -> String {
+    // mihomo understands full Clash.Meta YAML (proxies + proxy-groups). Several subconverter
+    // endpoints reject `target=clash` (HTTP 400) while serving `target=clashmeta`, so prefer
+    // `clashmeta` when converting a Surge subscription link for a mihomo http provider.
     if raw.contains("target=surge") {
-        raw.replace("target=surge", "target=clash")
-    } else if raw.contains("flag=surge") {
-        raw.replace("flag=surge", "flag=clash")
+        raw.replace("target=surge", "target=clashmeta")
     } else {
         raw.to_string()
     }
@@ -341,7 +348,7 @@ fn parse_rule_line(
     // Detect `AND,((PROTOCOL,DOH),...),<Group>` -> bind DoH server to that group directly in `dns.nameserver`
     let upper = body.to_ascii_uppercase();
     if upper.starts_with("AND,") && upper.contains("PROTOCOL,DOH") {
-        if let Some(group) = body.rsplit(',').next().map(str::trim) {
+        if let Some(group) = body.rsplit(',').next().map(str::trim).map(|g| g.trim_matches('"').trim()) {
             if !group.is_empty() {
                 out.doh_policy = Some(group.to_string());
             }
@@ -359,7 +366,7 @@ fn parse_rule_line(
     match kw.as_str() {
         "RULE-SET" if parts.len() >= 3 => {
             let target = parts[1].trim();
-            let group = parts[2].trim();
+            let group = parts[2].trim().trim_matches('"').trim();
             if target.eq_ignore_ascii_case("LAN") {
                 out.rules.push(format!("  - GEOSITE,private,{group}"));
                 out.rules.push(format!("  - GEOIP,private,{group},no-resolve"));
@@ -374,7 +381,7 @@ fn parse_rule_line(
             }
         }
         "PROCESS-NAME" if parts.len() >= 3 => {
-            let group = parts[2].trim();
+            let group = parts[2].trim().trim_matches('"').trim();
             if let Some(exe) = map_macos_process_to_windows(parts[1].trim()) {
                 if seen_win_procs.insert((exe.to_ascii_lowercase(), group.to_string())) {
                     out.rules
@@ -384,30 +391,30 @@ fn parse_rule_line(
         }
         "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" if parts.len() >= 3 => {
             let val = parts[1].trim();
-            let group = parts[2].trim();
+            let group = parts[2].trim().trim_matches('"').trim();
             out.rules
                 .push(format!("  - {kw},{val},{group}{suffix_note}"));
         }
         "DEST-PORT" | "DST-PORT" if parts.len() >= 3 => {
             let port = parts[1].trim();
-            let group = parts[2].trim();
+            let group = parts[2].trim().trim_matches('"').trim();
             out.rules
                 .push(format!("  - DST-PORT,{port},{group}{suffix_note}"));
         }
         "IN-PORT" if parts.len() >= 3 => {
             let port = parts[1].trim();
-            let group = parts[2].trim();
+            let group = parts[2].trim().trim_matches('"').trim();
             out.rules
                 .push(format!("  - IN-PORT,{port},{group}{suffix_note}"));
         }
         "GEOIP" if parts.len() >= 3 => {
             let code = parts[1].trim();
-            let group = parts[2].trim();
+            let group = parts[2].trim().trim_matches('"').trim();
             out.rules
                 .push(format!("  - GEOIP,{code},{group}{suffix_note}"));
         }
         "FINAL" | "MATCH" if parts.len() >= 2 => {
-            let group = parts[1].trim();
+            let group = parts[1].trim().trim_matches('"').trim();
             out.rules.push(format!("  - MATCH,{group}{suffix_note}"));
         }
         _ => {}
@@ -635,9 +642,19 @@ fn render_mihomo_yaml(p: &ParsedSurge) -> String {
             if let Some(interval) = g.interval {
                 out.push(format!("    interval: {interval}"));
             }
-            if !g.members.is_empty() {
+            let mut members = g.members.clone();
+            // Without an http proxy-provider backing `include-all-proxies`, include every
+            // converted manual proxy explicitly (mirrors Surge include-all-proxies=true).
+            if g.include_all_proxies && !has_main_sub {
+                for n in &p.manual_proxy_names {
+                    if !members.contains(n) {
+                        members.push(n.clone());
+                    }
+                }
+            }
+            if !members.is_empty() {
                 out.push("    proxies:".to_string());
-                for m in &g.members {
+                for m in &members {
                     out.push(format!("      - {}", yaml_quote(m)));
                 }
             }
@@ -736,7 +753,7 @@ nas.local = 192.168.1.5
 
         let yaml = convert_surge_to_mihomo_yaml(surge);
         assert!(yaml.contains("https://1.1.1.1/dns-query#DNS Relay"));
-        assert!(yaml.contains("target=clash"));
+        assert!(yaml.contains("target=clashmeta"));
         assert!(yaml.contains("PROCESS-NAME,SunBrowser.exe,Ads"));
         assert!(yaml.contains("PROCESS-NAME,Cursor.exe,AI"));
         assert!(yaml.contains("DST-PORT,22,DIRECT"));

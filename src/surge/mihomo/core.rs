@@ -121,10 +121,17 @@ fn stage_yaml_with_local_providers(plan: &MihomoImportPlan, stage_dir: &Path) ->
 }
 
 /// Runs `mihomo -t` on the staged configuration before touching live files.
-/// HTTP rule/proxy providers still use their real cache paths so downloaded caches warm up
-/// for the subsequent hot reload. Must NOT be called while holding `.lock` (spawns a child).
+/// The staging dir lives under `config_dir` (mihomo's `-d` home directory) rather than the
+/// system Temp dir: mihomo resolves relative `./providers/...` paths against the staged
+/// config file's directory and rejects provider paths outside home/SAFE_PATHS. Staging
+/// inside `config_dir` keeps both relative resolution and absolute paths inside home.
+/// Must NOT be called while holding `.lock` (spawns a child).
 pub fn precheck_plan(plan: &MihomoImportPlan, core: &Path) -> Result<(), String> {
-    let stage = tempfile::tempdir().map_err(|e| format!("创建预检临时目录失败: {e}"))?;
+    fs::create_dir_all(&plan.config_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let stage = tempfile::Builder::new()
+        .prefix(".precheck-")
+        .tempdir_in(&plan.config_dir)
+        .map_err(|e| format!("创建预检临时目录失败: {e}"))?;
     for (rel, content) in &plan.provider_files {
         let dest = stage.path().join(rel);
         if let Some(parent) = dest.parent() {
@@ -133,7 +140,6 @@ pub fn precheck_plan(plan: &MihomoImportPlan, core: &Path) -> Result<(), String>
         fs::write(&dest, content).map_err(|e| format!("写入预检 provider 失败: {e}"))?;
     }
 
-    fs::create_dir_all(&plan.config_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     fs::create_dir_all(plan.config_dir.join("providers")).ok();
     fs::create_dir_all(plan.config_dir.join("rulesets")).ok();
 
@@ -170,7 +176,11 @@ pub fn precheck_plan(plan: &MihomoImportPlan, core: &Path) -> Result<(), String>
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(e) => return Err(format!("等待预检进程失败: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待预检进程失败: {e}"));
+            }
         }
     };
 
@@ -180,10 +190,28 @@ pub fn precheck_plan(plan: &MihomoImportPlan, core: &Path) -> Result<(), String>
     if status.success() {
         return Ok(());
     }
-    Err(format!(
+    Err(build_precheck_error(&combined, &plan.warnings))
+}
+
+fn build_precheck_error(raw: &str, warnings: &[String]) -> String {
+    let mut msg = format!(
         "mihomo 内核预检未通过（已拦截，未修改任何文件）：\n{}",
-        format_precheck_output(&combined)
-    ))
+        format_precheck_output(raw)
+    );
+    let failed_includes: Vec<&str> = warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.contains("远程 #!include") && w.contains("无法展开"))
+        .collect();
+    if !failed_includes.is_empty() {
+        msg.push_str("\n以下远程 #!include 未展开（缺失的节点/策略组可能来自这些引用）：\n");
+        for w in failed_includes.into_iter().take(5) {
+            msg.push_str("- ");
+            msg.push_str(w);
+            msg.push('\n');
+        }
+    }
+    msg
 }
 
 fn format_precheck_output(raw: &str) -> String {
@@ -384,6 +412,21 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn precheck_error_includes_failed_remote_include_context() {
+        let raw = "level=error msg=\"rules[1] proxy [Proxy] not found\"\n";
+        let warnings = vec![
+            "远程 #!include（host/path）无法展开：远程引用返回 HTTP 404；对应 [Proxy Group] 部分已跳过".to_string(),
+            "已联网拉取并内联展开远程 #!include（other → rule）".to_string(),
+        ];
+        let err = build_precheck_error(raw, &warnings);
+        assert!(err.contains("proxy [Proxy] not found"), "{err}");
+        assert!(err.contains("host/path"), "{err}");
+        assert!(!err.contains("other → rule"), "successful expansion should not be listed: {err}");
+        let plain = build_precheck_error(raw, &[]);
+        assert!(!plain.contains("以下远程"), "{plain}");
+    }
+
+    #[test]
     fn staged_yaml_points_local_providers_at_stage_dir() {
         let cfg_dir = PathBuf::from("C:/mihomo");
         let stage_dir = PathBuf::from("C:/temp/stage");
@@ -439,5 +482,49 @@ mod tests {
         let err = precheck_plan(&bad, &core).unwrap_err();
         assert!(err.contains("预检未通过"), "unexpected error: {err}");
         assert!(!base.target_path.exists(), "precheck must not write live config");
+    }
+
+    #[test]
+    fn real_mihomo_precheck_accepts_relative_local_file_provider() {
+        let Some(core) = find_core_binary() else {
+            eprintln!("mihomo core not installed; skipping real precheck test");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("mihomo");
+        // Mirrors convert.rs: relative ./providers/<file>.yaml inside yaml_text, staged
+        // provider written from provider_files. Previously staged in system Temp, which
+        // mihomo rejected as "path is not subpath of home directory or SAFE_PATHS".
+        let yaml = "mixed-port: 17892\nmode: rule\nexternal-controller: 127.0.0.1:19099\n\
+            proxy-providers:\n  local:\n    type: file\n    path: ./providers/local-policy-0.yaml\n\
+            proxy-groups:\n  - name: G\n    type: select\n    use:\n      - local\n\
+            rules:\n  - MATCH,G\n";
+        let provider_yaml = "proxies:\n  - name: p1\n    type: http\n    server: 127.0.0.1\n    port: 18080\n";
+        let plan = MihomoImportPlan {
+            source_name: "t.zip".into(),
+            kind_label: "test".into(),
+            profile_name: "Main".into(),
+            target_path: cfg_dir.join("config.yaml"),
+            config_dir: cfg_dir.clone(),
+            yaml_text: yaml.into(),
+            provider_files: vec![("providers/local-policy-0.yaml".into(), provider_yaml.into())],
+            policy_group_selections: BTreeMap::new(),
+            available_profiles: Vec::new(),
+            stats_lines: Vec::new(),
+            warnings: Vec::new(),
+            source_path: tmp.path().join("t.zip"),
+        };
+        precheck_plan(&plan, &core).expect("relative local file provider must pass -t precheck");
+        assert!(!plan.target_path.exists(), "precheck must not write live config.yaml");
+        let leftovers: Vec<_> = fs::read_dir(&cfg_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".precheck-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging dir must be cleaned up: {leftovers:?}");
+        assert!(
+            !cfg_dir.join("providers/local-policy-0.yaml").exists(),
+            "precheck must not write live provider files"
+        );
     }
 }

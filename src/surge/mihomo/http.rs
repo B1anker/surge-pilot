@@ -263,50 +263,78 @@ pub fn fetch_remote_text(
     }
     let secs = timeout.as_secs().max(1).to_string();
     let cap = max_bytes.to_string();
-    let mut cmd = quiet_command(crate::platform::curl_bin());
-    let out = cmd
-        .stdin(Stdio::null())
-        .args([
-            "-sS",
-            "-L",
-            "--max-redirs",
-            "5",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-time",
-            &secs,
-            "--max-filesize",
-            &cap,
-            "-A",
-            "Surge/5.10",
-            "-w",
-            "\n%{http_code}",
-            full_url,
-        ])
-        .output()
-        .map_err(|e| format!("调用 curl 下载远程引用失败: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("下载远程引用失败（exit {:?}）", out.status.code())
-        } else {
-            err
-        });
-    }
-    let stdout = out.stdout;
-    let Some(nl) = stdout.iter().rposition(|&b| b == b'\n') else {
-        return Err("无法解析 curl 下载响应".into());
+    let (stdout, status) = {
+        let mut last_err = String::new();
+        let mut attempt_out = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(800));
+            }
+            let mut cmd = quiet_command(crate::platform::curl_bin());
+            let out = cmd
+                .stdin(Stdio::null())
+                .args([
+                    "-sS",
+                    "-L",
+                    "--max-redirs",
+                    "5",
+                    "--proto",
+                    "=http,https",
+                    "--proto-redir",
+                    "=http,https",
+                    "--max-time",
+                    &secs,
+                    "--max-filesize",
+                    &cap,
+                    "-A",
+                    "Surge/5.10",
+                    "-w",
+                    "\n%{http_code}",
+                    full_url,
+                ])
+                .output()
+                .map_err(|e| format!("调用 curl 下载远程引用失败: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last_err = if err.is_empty() {
+                    format!("下载远程引用失败（exit {:?}）", out.status.code())
+                } else {
+                    err
+                };
+                continue;
+            }
+            let stdout = out.stdout;
+            let Some(nl) = stdout.iter().rposition(|&b| b == b'\n') else {
+                last_err = "无法解析 curl 下载响应".into();
+                continue;
+            };
+            let status: u16 = match String::from_utf8_lossy(&stdout[nl + 1..]).trim().parse() {
+                Ok(s) => s,
+                Err(_) => {
+                    last_err = "无效的 HTTP 状态码".to_string();
+                    continue;
+                }
+            };
+            let retryable = matches!(status, 401 | 403 | 429 | 500..=599);
+            let body = stdout[..nl].to_vec();
+            attempt_out = Some((body, status, retryable));
+            if (200..300).contains(&status) || !retryable {
+                break;
+            }
+        }
+        let Some((body, status, _)) = attempt_out else {
+            return Err(if last_err.is_empty() {
+                "下载远程引用失败".into()
+            } else {
+                last_err
+            });
+        };
+        (body, status)
     };
-    let status: u16 = String::from_utf8_lossy(&stdout[nl + 1..])
-        .trim()
-        .parse()
-        .map_err(|_| "无效的 HTTP 状态码".to_string())?;
     if !(200..300).contains(&status) {
         return Err(format!("远程引用返回 HTTP {status}"));
     }
-    let body = &stdout[..nl];
+    let body = &stdout[..];
     if body.len() > max_bytes {
         return Err(format!("远程引用内容过大（超过 {max_bytes} 字节），已拒绝"));
     }
