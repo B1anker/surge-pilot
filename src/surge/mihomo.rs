@@ -1178,28 +1178,45 @@ pub fn fetch_hourly_traffic() -> Option<HourlyTrafficReport> {
 }
 
 fn build_hourly(st: &SessionTrafficState) -> HourlyTrafficReport {
-    // Aggregate minute buckets into local hour labels (HH:00) for the trend chart.
-    let mut by_hour: HashMap<String, (u64, u64)> = HashMap::new();
+    // Aggregate today's minute buckets into local hour labels (00:00..=current hour),
+    // zero-filling hours without traffic so the area chart has a full-day time axis.
+    let now_ts = now_unix_secs();
+    let (today_start, _) = local_day_and_month_starts(now_ts);
+    let now_label = format_unix_local(now_ts);
+    let current_h: u32 = now_label
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.get(0..2))
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(23);
+
+    let mut by_hour: HashMap<u32, (u64, u64)> = HashMap::new();
     for (minute, b) in &st.minute_buckets {
+        if *minute < today_start {
+            continue;
+        }
         let label_full = format_unix_local(*minute as u64);
         if let Some(t) = label_full.split_whitespace().nth(1).and_then(|t| t.get(0..2)) {
-            let entry = by_hour.entry(format!("{t}:00")).or_default();
+            let h: u32 = t.parse().unwrap_or(0);
+            let entry = by_hour.entry(h).or_default();
             for (pol, pair) in &b.by_policy {
                 if pol.eq_ignore_ascii_case("DIRECT") {
                     entry.0 = entry.0.saturating_add(pair.total());
-                } else {
+                } else if !pol.eq_ignore_ascii_case("REJECT") {
                     entry.1 = entry.1.saturating_add(pair.total());
                 }
             }
         }
     }
-    let mut hours: Vec<HourlyTrafficPoint> = by_hour
-        .into_iter()
-        .map(|(hour, (d, p))| HourlyTrafficPoint {
-            hour,
-            total_bytes: d.saturating_add(p),
-            direct_bytes: d,
-            proxied_bytes: p,
+    let mut hours: Vec<HourlyTrafficPoint> = (0..=current_h)
+        .map(|h| {
+            let (d, p) = by_hour.get(&h).copied().unwrap_or((0, 0));
+            HourlyTrafficPoint {
+                hour: format!("{h:02}:00"),
+                total_bytes: d.saturating_add(p),
+                direct_bytes: d,
+                proxied_bytes: p,
+            }
         })
         .collect();
     hours.sort_by(|a, b| a.hour.cmp(&b.hour));
@@ -2051,5 +2068,19 @@ mod tests {
         assert_eq!(c.get(TrafficWindow::M5).total(), 110);
         assert_eq!(c.get(TrafficWindow::H6).total(), 1020);
         assert_eq!(c.get(TrafficWindow::Today).total(), 1020);
+
+        let st = SessionTrafficState {
+            minute_buckets: minutes,
+            ..SessionTrafficState::default()
+        };
+        let hourly = build_hourly(&st);
+        assert!(hourly.hours.len() >= 2);
+        assert_eq!(hourly.hours.last().map(|h| h.hour.as_str()), {
+            let l = format_unix_local(now_unix_secs());
+            l.split_whitespace()
+                .nth(1)
+                .and_then(|t| t.get(0..2))
+                .map(|h| Box::leak(format!("{h}:00").into_boxed_str()) as &str)
+        });
     }
 }
