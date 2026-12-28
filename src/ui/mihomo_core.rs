@@ -755,6 +755,7 @@ impl SurgePilotApp {
         Some(
             div()
                 .id("mihomo-core-modal-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
