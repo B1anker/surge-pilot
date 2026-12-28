@@ -12,12 +12,13 @@ use super::{
     AppTrafficGroup, DnsLatencyReport, GlobalTrafficPeriods, HostTrafficStat, HourlyTrafficPoint,
     HourlyTrafficReport, PolicyGroup, PolicyTrafficStat, ProcessTrafficBreakdown,
     RecentTrafficSnapshot, RouteExplain, RuleType, RuleUsageStat, TrafficStatDb, TrafficSummary,
-    WindowCounters, WindowPair, mask_sensitive_url, normalize_input, support,
+    TrafficWindow, WindowCounters, WindowPair, mask_sensitive_url, normalize_input, support,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const SETTINGS_FILE: &str = "mihomo-settings.json";
@@ -727,12 +728,19 @@ pub fn fetch_dns_latency() -> Option<DnsLatencyReport> {
 struct ConnRecord {
     process: String,
     host: String,
-    policy: String,
     rule_type: String,
     rule_payload: String,
     up: u64,
     down: u64,
     start_hhmm: String,
+    last_seen_seq: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MinuteBucket {
+    total: WindowPair,
+    by_process: HashMap<String, WindowPair>,
+    by_policy: HashMap<String, WindowPair>,
 }
 
 #[derive(Default)]
@@ -743,9 +751,13 @@ struct SessionTrafficState {
     last_total_down: u64,
     up_rate_bps: u64,
     down_rate_bps: u64,
+    poll_seq: u64,
+    /// All non-internal connections ever observed this session (cumulative latest byte
+    /// counters). Kept after a connection closes so short-lived requests still count.
     seen_conns: HashMap<String, ConnRecord>,
-    /// Per-hour `(direct_bytes, proxied_bytes)` indexed by `HH:00`.
-    hourly_buckets: HashMap<String, (u64, u64)>,
+    /// Minute-aligned traffic deltas indexed by minute-start Unix seconds. Powers real
+    /// per-window totals (5m / 1h / today / month) for global, process and policy stats.
+    minute_buckets: HashMap<i64, MinuteBucket>,
 }
 
 fn traffic_state() -> &'static Mutex<SessionTrafficState> {
@@ -793,6 +805,8 @@ struct MihomoConnMetadata {
     process: String,
     #[serde(rename = "processPath", default)]
     process_path: String,
+    #[serde(rename = "type", default)]
+    conn_type: String,
 }
 
 fn extract_hhmm_from_rfc3339(ts: &str) -> String {
@@ -804,14 +818,30 @@ fn extract_hhmm_from_rfc3339(ts: &str) -> String {
     String::new()
 }
 
-fn current_hour_bucket_label() -> String {
-    let full = format_unix_local(now_unix_secs());
-    // `YYYY-MM-DD HH:MM:SS` -> `HH:00`
-    full.split_whitespace()
-        .nth(1)
-        .and_then(|t| t.get(0..2))
-        .map(|h| format!("{h}:00"))
-        .unwrap_or_else(|| "00:00".to_string())
+/// How often the background recorder samples `/connections` (mihomo only returns currently
+/// open connections, so a tight local sampling interval is needed to catch short requests).
+const TRAFFIC_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Retention for minute-level delta buckets (must cover `ThisMonth`).
+const MINUTE_RETENTION_SECS: i64 = 35 * 24 * 3600;
+const MAX_TRACKED_CONNS: usize = 8000;
+
+/// Starts the session-wide background sampler once (mihomo backend only). Runs over local
+/// HTTP via direct TcpStream (no child process, never touches `.lock`), so traffic is recorded
+/// even while the user is on another tab.
+pub fn ensure_traffic_recorder() {
+    if !is_mihomo_backend() {
+        return;
+    }
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = thread::Builder::new()
+            .name("mihomo-traffic-recorder".to_string())
+            .spawn(|| loop {
+                let s = load_settings();
+                let _ = poll_connections_with(&s);
+                std::thread::sleep(TRAFFIC_POLL_INTERVAL);
+            });
+    });
 }
 
 fn poll_connections_with(s: &MihomoSettings) -> Option<()> {
@@ -834,11 +864,20 @@ fn poll_connections_with(s: &MihomoSettings) -> Option<()> {
 
 fn ingest_connections_payload(payload: MihomoConnectionsPayload) {
     let now = Instant::now();
-    let hour_label = current_hour_bucket_label();
+    let now_ts = now_unix_secs() as i64;
+    let minute_start = (now_ts / 60) * 60;
     let Ok(mut st) = traffic_state().lock() else {
         return;
     };
+    ingest_into_state(&mut st, payload, now, minute_start);
+}
 
+fn ingest_into_state(
+    st: &mut SessionTrafficState,
+    payload: MihomoConnectionsPayload,
+    now: Instant,
+    minute_start: i64,
+) {
     if st.started_at_label.is_empty() {
         st.started_at_label = format_unix_local(now_unix_secs());
     }
@@ -853,20 +892,30 @@ fn ingest_connections_payload(payload: MihomoConnectionsPayload) {
     st.last_poll_at = Some(now);
     st.last_total_up = payload.upload_total;
     st.last_total_down = payload.download_total;
+    st.poll_seq = st.poll_seq.saturating_add(1);
+    let seq = st.poll_seq;
 
-    let mut delta_direct = 0u64;
-    let mut delta_proxy = 0u64;
+    let bucket = st.minute_buckets.entry(minute_start).or_default();
 
     for conn in payload.connections.unwrap_or_default() {
+        // mihomo's own internal dials (e.g. upstream DNS over TLS to 1.1.1.1) are reported with
+        // metadata.type == "Inner" and no process name. They are not user app sessions.
+        if conn.metadata.conn_type.eq_ignore_ascii_case("Inner") {
+            continue;
+        }
         let host = if !conn.metadata.host.is_empty() {
             conn.metadata.host
         } else {
             conn.metadata.destination_ip
         };
-        let process = if !conn.metadata.process_path.is_empty() {
-            conn.metadata.process_path
-        } else if !conn.metadata.process.is_empty() {
+        let process = if !conn.metadata.process.is_empty() {
             conn.metadata.process
+        } else if !conn.metadata.process_path.is_empty() {
+            conn.metadata.process_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&conn.metadata.process_path)
+                .to_string()
         } else {
             "未知进程".to_string()
         };
@@ -878,60 +927,131 @@ fn ingest_connections_payload(payload: MihomoConnectionsPayload) {
             .unwrap_or_else(|| "DIRECT".to_string());
         let start_hhmm = extract_hhmm_from_rfc3339(&conn.start);
 
-        let (prev_up, prev_down) = st
-            .seen_conns
-            .get(&conn.id)
-            .map(|c| (c.up, c.down))
-            .unwrap_or((0, 0));
-        let added = conn
-            .upload
-            .saturating_sub(prev_up)
-            .saturating_add(conn.download.saturating_sub(prev_down));
-        if policy.eq_ignore_ascii_case("DIRECT") {
-            delta_direct = delta_direct.saturating_add(added);
-        } else {
-            delta_proxy = delta_proxy.saturating_add(added);
-        }
-
         let key = if conn.id.is_empty() {
-            format!("{process}|{host}|{policy}")
+            format!("{process}|{host}|{policy}|{}", conn.start)
         } else {
             conn.id
         };
+        let (prev_up, prev_down) = st
+            .seen_conns
+            .get(&key)
+            .map(|c| (c.up, c.down))
+            .unwrap_or((0, 0));
+        let delta_up = conn.upload.saturating_sub(prev_up);
+        let delta_down = conn.download.saturating_sub(prev_down);
+        let delta_total = delta_up.saturating_add(delta_down);
+
+        if delta_total > 0 {
+            bucket.total.down = bucket.total.down.saturating_add(delta_down);
+            bucket.total.up = bucket.total.up.saturating_add(delta_up);
+            let pp = bucket.by_process.entry(process.clone()).or_default();
+            pp.down = pp.down.saturating_add(delta_down);
+            pp.up = pp.up.saturating_add(delta_up);
+            let pol = bucket.by_policy.entry(policy.clone()).or_default();
+            pol.down = pol.down.saturating_add(delta_down);
+            pol.up = pol.up.saturating_add(delta_up);
+        }
+
         st.seen_conns.insert(
             key,
             ConnRecord {
                 process,
                 host,
-                policy,
                 rule_type: conn.rule,
                 rule_payload: conn.rule_payload,
                 up: conn.upload,
                 down: conn.download,
                 start_hhmm,
+                last_seen_seq: seq,
             },
         );
     }
 
-    // Keep memory bounded across long sessions.
-    if st.seen_conns.len() > 2000 {
-        let mut keys: Vec<(String, u64)> = st
+    // Keep memory bounded across long sessions: drop least-recently-seen records first.
+    if st.seen_conns.len() > MAX_TRACKED_CONNS {
+        let mut entries: Vec<(String, u64)> = st
             .seen_conns
             .iter()
-            .map(|(k, v)| (k.clone(), v.up.saturating_add(v.down)))
+            .map(|(k, v)| (k.clone(), v.last_seen_seq))
             .collect();
-        keys.sort_by_key(|(_, b)| *b);
-        for (k, _) in keys.into_iter().take(500) {
+        entries.sort_by_key(|(_, s)| *s);
+        for (k, _) in entries.into_iter().take(MAX_TRACKED_CONNS / 4) {
             st.seen_conns.remove(&k);
         }
     }
 
-    let entry = st.hourly_buckets.entry(hour_label).or_insert((0, 0));
-    entry.0 = entry.0.saturating_add(delta_direct);
-    entry.1 = entry.1.saturating_add(delta_proxy);
+    // Prune minute buckets outside the retention horizon (retain a few extra days for ThisMonth).
+    let cutoff = minute_start - MINUTE_RETENTION_SECS;
+    st.minute_buckets.retain(|m, _| *m >= cutoff);
+}
+
+fn local_day_and_month_starts(now_ts: u64) -> (i64, i64) {
+    let full = format_unix_local(now_ts);
+    let mut parts = full.split_whitespace();
+    let date = parts.next().unwrap_or("");
+    let time = parts.next().unwrap_or("00:00:00");
+    let mut t = time.split(':');
+    let h: u64 = t.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let m: u64 = t.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let s: u64 = t.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let day_of_month: i64 = date
+        .rsplit('-')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let today_start = now_ts as i64 - (h * 3600 + m * 60 + s) as i64;
+    let month_start = today_start - (day_of_month.max(1) - 1) * 86400;
+    (today_start, month_start)
+}
+
+fn build_window_counters(
+    minutes: &HashMap<i64, MinuteBucket>,
+    process: Option<&str>,
+    policy: Option<&str>,
+) -> WindowCounters {
+    let now_ts = now_unix_secs();
+    let now = now_ts as i64;
+    let (today_start, month_start) = local_day_and_month_starts(now_ts);
+    let bounds = [
+        now - 5 * 60,     // M5
+        now - 15 * 60,    // M15
+        now - 60 * 60,    // M60
+        now - 6 * 3600,   // H6
+        now - 12 * 3600,  // H12
+        now - 24 * 3600,  // H24
+        today_start,      // Today
+        month_start,      // ThisMonth
+    ];
+    let pair_of = |b: &MinuteBucket| -> WindowPair {
+        if let Some(p) = process {
+            return b.by_process.get(p).copied().unwrap_or_default();
+        }
+        if let Some(pol) = policy {
+            return b.by_policy.get(pol).copied().unwrap_or_default();
+        }
+        b.total
+    };
+
+    let mut out = WindowCounters::default();
+    for (m, b) in minutes {
+        let pair = pair_of(b);
+        if pair.total() == 0 {
+            continue;
+        }
+        out.total_down = out.total_down.saturating_add(pair.down);
+        out.total_up = out.total_up.saturating_add(pair.up);
+        for (i, bound) in bounds.iter().enumerate() {
+            if *m >= *bound {
+                out.buckets[i].down = out.buckets[i].down.saturating_add(pair.down);
+                out.buckets[i].up = out.buckets[i].up.saturating_add(pair.up);
+            }
+        }
+    }
+    out
 }
 
 pub fn fetch_live_traffic_snapshot() -> RecentTrafficSnapshot {
+    ensure_traffic_recorder();
     let s = load_settings();
     let _ = poll_connections_with(&s);
     let Ok(st) = traffic_state().lock() else {
@@ -1004,40 +1124,79 @@ fn build_recent_snapshot(st: &SessionTrafficState) -> RecentTrafficSnapshot {
 }
 
 pub fn fetch_traffic_summary() -> Option<TrafficSummary> {
+    ensure_traffic_recorder();
     let s = load_settings();
     poll_connections_with(&s)?;
     let st = traffic_state().lock().ok()?;
-    let mut direct_bytes = 0u64;
-    let mut proxy_bytes = 0u64;
-    for rec in st.seen_conns.values() {
-        let total = rec.up.saturating_add(rec.down);
-        if rec.policy.eq_ignore_ascii_case("DIRECT") {
-            direct_bytes = direct_bytes.saturating_add(total);
-        } else {
-            proxy_bytes = proxy_bytes.saturating_add(total);
-        }
-    }
-    Some(TrafficSummary {
+    Some(build_summary(&st))
+}
+
+fn build_summary(st: &SessionTrafficState) -> TrafficSummary {
+    let global_today = build_window_counters(&st.minute_buckets, None, None)
+        .buckets
+        .get(TrafficWindow::Today.index())
+        .copied()
+        .unwrap_or_default();
+    let (direct_bytes, proxy_bytes) = build_policy_direct_proxy(st, TrafficWindow::Today);
+    TrafficSummary {
         started_at: st.started_at_label.clone(),
         down_rate_bps: st.down_rate_bps,
         up_rate_bps: st.up_rate_bps,
-        total_down_bytes: st.last_total_down,
-        total_up_bytes: st.last_total_up,
+        total_down_bytes: global_today.down,
+        total_up_bytes: global_today.up,
         direct_bytes,
         proxy_bytes,
-    })
+    }
+}
+
+fn build_policy_direct_proxy(st: &SessionTrafficState, w: TrafficWindow) -> (u64, u64) {
+    let mut direct = 0u64;
+    let mut proxy = 0u64;
+    let policies: HashSet<&str> = st
+        .minute_buckets
+        .values()
+        .flat_map(|b| b.by_policy.keys().map(String::as_str))
+        .collect();
+    for name in policies {
+        let c = build_window_counters(&st.minute_buckets, None, Some(name));
+        let sum = c.get(w).total();
+        if name.eq_ignore_ascii_case("DIRECT") {
+            direct = direct.saturating_add(sum);
+        } else if !name.eq_ignore_ascii_case("REJECT") {
+            proxy = proxy.saturating_add(sum);
+        }
+    }
+    (direct, proxy)
 }
 
 pub fn fetch_hourly_traffic() -> Option<HourlyTrafficReport> {
+    ensure_traffic_recorder();
     let s = load_settings();
     poll_connections_with(&s)?;
     let st = traffic_state().lock().ok()?;
+    Some(build_hourly(&st))
+}
 
-    let mut hours: Vec<HourlyTrafficPoint> = st
-        .hourly_buckets
-        .iter()
-        .map(|(h, &(d, p))| HourlyTrafficPoint {
-            hour: h.clone(),
+fn build_hourly(st: &SessionTrafficState) -> HourlyTrafficReport {
+    // Aggregate minute buckets into local hour labels (HH:00) for the trend chart.
+    let mut by_hour: HashMap<String, (u64, u64)> = HashMap::new();
+    for (minute, b) in &st.minute_buckets {
+        let label_full = format_unix_local(*minute as u64);
+        if let Some(t) = label_full.split_whitespace().nth(1).and_then(|t| t.get(0..2)) {
+            let entry = by_hour.entry(format!("{t}:00")).or_default();
+            for (pol, pair) in &b.by_policy {
+                if pol.eq_ignore_ascii_case("DIRECT") {
+                    entry.0 = entry.0.saturating_add(pair.total());
+                } else {
+                    entry.1 = entry.1.saturating_add(pair.total());
+                }
+            }
+        }
+    }
+    let mut hours: Vec<HourlyTrafficPoint> = by_hour
+        .into_iter()
+        .map(|(hour, (d, p))| HourlyTrafficPoint {
+            hour,
             total_bytes: d.saturating_add(p),
             direct_bytes: d,
             proxied_bytes: p,
@@ -1046,9 +1205,10 @@ pub fn fetch_hourly_traffic() -> Option<HourlyTrafficReport> {
     hours.sort_by(|a, b| a.hour.cmp(&b.hour));
 
     let mut policy_totals: HashMap<String, u64> = HashMap::new();
-    for rec in st.seen_conns.values() {
-        let total = rec.up.saturating_add(rec.down);
-        *policy_totals.entry(rec.policy.clone()).or_insert(0) += total;
+    for b in st.minute_buckets.values() {
+        for (pol, pair) in &b.by_policy {
+            *policy_totals.entry(pol.clone()).or_insert(0) += pair.total();
+        }
     }
     let mut policies: Vec<PolicyTrafficStat> = policy_totals
         .into_iter()
@@ -1056,56 +1216,55 @@ pub fn fetch_hourly_traffic() -> Option<HourlyTrafficReport> {
         .collect();
     policies.sort_by(|a, b| b.bytes.cmp(&a.bytes));
 
-    Some(HourlyTrafficReport { hours, policies })
-}
-
-fn fill_all_windows(down: u64, up: u64) -> WindowCounters {
-    let pair = WindowPair { down, up };
-    WindowCounters {
-        buckets: [pair; 8],
-        last_month: WindowPair::default(),
-        total_down: down,
-        total_up: up,
-    }
+    HourlyTrafficReport { hours, policies }
 }
 
 pub fn fetch_traffic_stat_db() -> TrafficStatDb {
+    ensure_traffic_recorder();
     let s = load_settings();
     let _ = poll_connections_with(&s);
     let Ok(st) = traffic_state().lock() else {
         return TrafficStatDb::default();
     };
+    build_stat_db(&st)
+}
 
-    let mut policy_map: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut proc_map: HashMap<String, (u64, u64)> = HashMap::new();
-    for rec in st.seen_conns.values() {
-        let pe = policy_map.entry(rec.policy.clone()).or_insert((0, 0));
-        pe.0 = pe.0.saturating_add(rec.down);
-        pe.1 = pe.1.saturating_add(rec.up);
-
-        let pr = proc_map.entry(rec.process.clone()).or_insert((0, 0));
-        pr.0 = pr.0.saturating_add(rec.down);
-        pr.1 = pr.1.saturating_add(rec.up);
-    }
-
-    let mut policies: Vec<(String, WindowCounters)> = policy_map
+fn build_stat_db(st: &SessionTrafficState) -> TrafficStatDb {
+    let global = build_window_counters(&st.minute_buckets, None, None);
+    let policy_names: HashSet<String> = st
+        .minute_buckets
+        .values()
+        .flat_map(|b| b.by_policy.keys().cloned())
+        .collect();
+    let mut policies: Vec<(String, WindowCounters)> = policy_names
         .into_iter()
-        .map(|(k, (d, u))| (k, fill_all_windows(d, u)))
+        .map(|name| {
+            let c = build_window_counters(&st.minute_buckets, None, Some(&name));
+            (name, c)
+        })
         .collect();
     policies.sort_by(|a, b| {
         (b.1.total_down + b.1.total_up).cmp(&(a.1.total_down + a.1.total_up))
     });
 
-    let mut processes: Vec<(String, WindowCounters)> = proc_map
+    let proc_names: HashSet<String> = st
+        .minute_buckets
+        .values()
+        .flat_map(|b| b.by_process.keys().cloned())
+        .collect();
+    let mut processes: Vec<(String, WindowCounters)> = proc_names
         .into_iter()
-        .map(|(k, (d, u))| (k, fill_all_windows(d, u)))
+        .map(|name| {
+            let c = build_window_counters(&st.minute_buckets, Some(&name), None);
+            (name, c)
+        })
         .collect();
     processes.sort_by(|a, b| {
         (b.1.total_down + b.1.total_up).cmp(&(a.1.total_down + a.1.total_up))
     });
 
     TrafficStatDb {
-        global: fill_all_windows(st.last_total_down, st.last_total_up),
+        global,
         policies,
         processes,
     }
@@ -1113,28 +1272,40 @@ pub fn fetch_traffic_stat_db() -> TrafficStatDb {
 
 #[allow(dead_code)]
 pub fn fetch_global_traffic_periods() -> Option<GlobalTrafficPeriods> {
+    ensure_traffic_recorder();
     let s = load_settings();
     poll_connections_with(&s)?;
     let st = traffic_state().lock().ok()?;
+    let c = build_window_counters(&st.minute_buckets, None, None);
     Some(GlobalTrafficPeriods {
-        m5_down: st.last_total_down,
-        m5_up: st.last_total_up,
-        m60_down: st.last_total_down,
-        m60_up: st.last_total_up,
-        h24_down: st.last_total_down,
-        h24_up: st.last_total_up,
-        today_down: st.last_total_down,
-        today_up: st.last_total_up,
-        month_down: st.last_total_down,
-        month_up: st.last_total_up,
-        total_down: st.last_total_down,
-        total_up: st.last_total_up,
+        m5_down: c.get(TrafficWindow::M5).down,
+        m5_up: c.get(TrafficWindow::M5).up,
+        m60_down: c.get(TrafficWindow::M60).down,
+        m60_up: c.get(TrafficWindow::M60).up,
+        h24_down: c.get(TrafficWindow::H24).down,
+        h24_up: c.get(TrafficWindow::H24).up,
+        today_down: c.get(TrafficWindow::Today).down,
+        today_up: c.get(TrafficWindow::Today).up,
+        month_down: c.get(TrafficWindow::ThisMonth).down,
+        month_up: c.get(TrafficWindow::ThisMonth).up,
+        total_down: c.total_down,
+        total_up: c.total_up,
     })
 }
 
 #[allow(dead_code)]
 pub fn fetch_process_host_breakdown() -> ProcessTrafficBreakdown {
-    let snap = fetch_live_traffic_snapshot();
+    ensure_traffic_recorder();
+    let s = load_settings();
+    let _ = poll_connections_with(&s);
+    let Ok(st) = traffic_state().lock() else {
+        return ProcessTrafficBreakdown::default();
+    };
+    build_breakdown(&st)
+}
+
+fn build_breakdown(st: &SessionTrafficState) -> ProcessTrafficBreakdown {
+    let snap = build_recent_snapshot(st);
     let total_bytes: u64 = snap.groups.iter().map(AppTrafficGroup::total_bytes).sum();
     let app_count = snap.groups.len();
     ProcessTrafficBreakdown {
@@ -1147,12 +1318,56 @@ pub fn fetch_process_host_breakdown() -> ProcessTrafficBreakdown {
     }
 }
 
+/// Returns every live-traffic dashboard section from a SINGLE `/connections` poll,
+/// avoiding repeated concurrent fetches and keeping all cards mutually consistent.
+pub fn fetch_traffic_dashboard(
+    include_usage: bool,
+) -> (
+    RecentTrafficSnapshot,
+    Option<TrafficSummary>,
+    TrafficStatDb,
+    ProcessTrafficBreakdown,
+    Option<HourlyTrafficReport>,
+    Vec<RuleUsageStat>,
+) {
+    ensure_traffic_recorder();
+    let s = load_settings();
+    let _ = poll_connections_with(&s);
+    let Ok(st) = traffic_state().lock() else {
+        return (
+            RecentTrafficSnapshot::default(),
+            None,
+            TrafficStatDb::default(),
+            ProcessTrafficBreakdown::default(),
+            None,
+            Vec::new(),
+        );
+    };
+    (
+        build_recent_snapshot(&st),
+        Some(build_summary(&st)),
+        build_stat_db(&st),
+        build_breakdown(&st),
+        Some(build_hourly(&st)),
+        if include_usage {
+            build_rule_usage(&st)
+        } else {
+            Vec::new()
+        },
+    )
+}
+
 pub fn fetch_rule_usage() -> Vec<RuleUsageStat> {
+    ensure_traffic_recorder();
     let s = load_settings();
     let _ = poll_connections_with(&s);
     let Ok(st) = traffic_state().lock() else {
         return Vec::new();
     };
+    build_rule_usage(&st)
+}
+
+fn build_rule_usage(st: &SessionTrafficState) -> Vec<RuleUsageStat> {
     let mut counts: HashMap<(String, String), u64> = HashMap::new();
     for rec in st.seen_conns.values() {
         if !rec.rule_type.is_empty() {
@@ -1731,12 +1946,12 @@ mod tests {
                     .process_path
                     .clone(),
                 host: "api.openai.com".into(),
-                policy: "AI".into(),
                 rule_type: "DomainSuffix".into(),
                 rule_payload: "openai.com".into(),
                 up: 1024,
                 down: 8192,
                 start_hhmm: "18:30".into(),
+                last_seen_seq: 1,
             },
         );
         let snap = build_recent_snapshot(&st);
@@ -1744,5 +1959,97 @@ mod tests {
         assert_eq!(snap.groups.len(), 1);
         assert_eq!(snap.groups[0].hosts[0].host, "api.openai.com");
         assert_eq!(snap.groups[0].down_bytes, 8192);
+    }
+
+    #[test]
+    fn inner_connections_are_filtered_and_user_stats_accumulate() {
+        let mut st = SessionTrafficState::default();
+        let base = now_unix_secs() as i64;
+        let minute = (base / 60) * 60;
+
+        let mk = |id: &str, kind: &str, proc: &str, host: &str, up: u64, down: u64, policy: &str| {
+            serde_json::from_value::<MihomoConnectionsPayload>(serde_json::json!({
+                "downloadTotal": 0,
+                "uploadTotal": 0,
+                "connections": [{
+                    "id": id, "upload": up, "download": down,
+                    "start": "2026-12-28T15:00:00+08:00",
+                    "chains": ["US-01", policy],
+                    "rule": "DomainSuffix", "rulePayload": "example.com",
+                    "metadata": {
+                        "type": kind, "host": host, "process": proc
+                    }
+                }]
+            }))
+            .unwrap()
+        };
+
+        // mihomo internal DNS dial (no process, type Inner) must not appear as user traffic.
+        ingest_into_state(
+            &mut st,
+            mk("inner-1", "Inner", "", "1.1.1.1", 2000, 6000, "DNS Relay"),
+            Instant::now(),
+            minute,
+        );
+        assert!(st.seen_conns.is_empty());
+        assert!(st.minute_buckets[&minute].by_process.is_empty());
+
+        // User browser connection observed across two polls, then closes.
+        ingest_into_state(
+            &mut st,
+            mk("c1", "HTTP", "chrome.exe", "example.com", 100, 500, "Proxy"),
+            Instant::now(),
+            minute,
+        );
+        ingest_into_state(
+            &mut st,
+            mk("c1", "HTTP", "chrome.exe", "example.com", 300, 2500, "Proxy"),
+            Instant::now(),
+            minute,
+        );
+        let closed: MihomoConnectionsPayload = serde_json::from_str(
+            r#"{"downloadTotal":2800,"uploadTotal":300,"connections":[]}"#,
+        )
+        .unwrap();
+        ingest_into_state(&mut st, closed, Instant::now(), minute);
+
+        let snap = build_recent_snapshot(&st);
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.groups[0].process, "chrome.exe");
+        assert_eq!(snap.groups[0].total_hits, 1);
+        assert_eq!(snap.groups[0].down_bytes, 2500);
+        assert_eq!(snap.groups[0].up_bytes, 300);
+
+        let stat_db = build_stat_db(&st);
+        let today = stat_db.global_pair(TrafficWindow::Today);
+        assert_eq!(today.down, 2500);
+        assert_eq!(today.up, 300);
+        let (direct, proxy) = stat_db.direct_vs_proxy(TrafficWindow::Today);
+        assert_eq!(direct, 0);
+        assert_eq!(proxy, 2800);
+        assert!(!stat_db.policies.iter().any(|(n, _)| n == "DNS Relay"));
+    }
+
+    #[test]
+    fn window_counters_distinguish_time_windows() {
+        let now = now_unix_secs() as i64;
+        let mut minutes = HashMap::new();
+        let recent_m = (now / 60) * 60;
+        let old_m = recent_m - 60 * 60; // one hour ago
+        for (m, down) in [(recent_m, 100u64), (old_m, 900u64)] {
+            let mut b = MinuteBucket {
+                total: WindowPair { down, up: 10 },
+                ..MinuteBucket::default()
+            };
+            b.by_process
+                .insert("app.exe".into(), WindowPair { down, up: 10 });
+            b.by_policy
+                .insert("DIRECT".into(), WindowPair { down, up: 10 });
+            minutes.insert(m, b);
+        }
+        let c = build_window_counters(&minutes, Some("app.exe"), None);
+        assert_eq!(c.get(TrafficWindow::M5).total(), 110);
+        assert_eq!(c.get(TrafficWindow::H6).total(), 1020);
+        assert_eq!(c.get(TrafficWindow::Today).total(), 1020);
     }
 }

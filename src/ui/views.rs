@@ -2079,7 +2079,7 @@ impl SurgePilotApp {
                                 px(6.),
                             ))
                             .child(if self.live_auto_refresh {
-                                "自动刷新 · 3s"
+                                "自动刷新 · 1s"
                             } else {
                                 "已暂停刷新"
                             }),

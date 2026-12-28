@@ -14,9 +14,10 @@ use crate::surge::{
     HourlyTrafficReport, OverrideRule, PolicyGroup, ProcessTrafficBreakdown, RecentTrafficSnapshot,
     RouteExplain, RuleType, RuleUsageStat, SERVICE_BUNDLES, SurgeWorkspace, TrafficStatDb,
     TrafficSummary, TrafficWindow, build_rule_hits_index, display_process_name,
-    explain_domain_via_cli, fetch_dns_latency, fetch_external_resources_with_groups,
-    fetch_hourly_traffic, fetch_live_traffic_snapshot, fetch_process_host_breakdown,
-    fetch_rule_usage, fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
+    ensure_traffic_recorder, explain_domain_via_cli, fetch_dns_latency,
+    fetch_external_resources_with_groups, fetch_hourly_traffic, fetch_live_traffic_snapshot,
+    fetch_process_host_breakdown, fetch_rule_usage, fetch_traffic_dashboard,
+    fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
     has_surge_cli, list_backups, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
     test_policy_group_latency, update_external_resources,
 };
@@ -294,6 +295,7 @@ pub struct SurgePilotApp {
 
 impl SurgePilotApp {
     pub fn new(workspace: SurgeWorkspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        ensure_traffic_recorder();
         sync_component_theme(false, Some(window), cx);
         let focus_handle = cx.focus_handle();
 
@@ -846,7 +848,7 @@ impl SurgePilotApp {
         let seq = self.live_poll_seq;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = this
                     .update(cx, |app, cx| {
                         if app.active_view != ActiveView::LiveTraffic
@@ -1313,18 +1315,7 @@ impl SurgePilotApp {
             cx.notify();
         }
         let task = cx.background_executor().spawn(async move {
-            (
-                fetch_live_traffic_snapshot(),
-                fetch_traffic_summary(),
-                fetch_traffic_stat_db(),
-                fetch_process_host_breakdown(),
-                fetch_hourly_traffic(),
-                if silent {
-                    Vec::new()
-                } else {
-                    fetch_rule_usage()
-                },
-            )
+            fetch_traffic_dashboard(!silent)
         });
         cx.spawn(async move |this, cx| {
             let (snapshot, summary, stat_db, breakdown, hourly, usage) = task.await;

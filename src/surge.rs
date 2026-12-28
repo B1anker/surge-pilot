@@ -1350,6 +1350,39 @@ pub fn fetch_traffic_stat_db() -> TrafficStatDb {
     parse_traffic_stat_db(&String::from_utf8_lossy(&output.stdout))
 }
 
+pub type TrafficDashboardBundle = (
+    RecentTrafficSnapshot,
+    Option<TrafficSummary>,
+    TrafficStatDb,
+    ProcessTrafficBreakdown,
+    Option<HourlyTrafficReport>,
+    Vec<RuleUsageStat>,
+);
+
+/// Starts continuous background traffic sampling when on the mihomo backend.
+pub fn ensure_traffic_recorder() {
+    mihomo::ensure_traffic_recorder();
+}
+
+/// Fetches all live-traffic dashboard sections (one backend poll on mihomo).
+pub fn fetch_traffic_dashboard(include_usage: bool) -> TrafficDashboardBundle {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::fetch_traffic_dashboard(include_usage);
+    }
+    (
+        fetch_live_traffic_snapshot(),
+        fetch_traffic_summary(),
+        fetch_traffic_stat_db(),
+        fetch_process_host_breakdown(),
+        fetch_hourly_traffic(),
+        if include_usage {
+            fetch_rule_usage()
+        } else {
+            Vec::new()
+        },
+    )
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalTrafficPeriods {
