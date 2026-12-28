@@ -1,5 +1,6 @@
 pub mod convert;
 pub mod http;
+pub mod import;
 pub mod yaml;
 
 use super::resources::{

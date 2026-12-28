@@ -1,5 +1,7 @@
 mod backups;
 mod dns;
+mod export;
+mod group_source;
 mod routes;
 pub mod style;
 mod subscriptions;
@@ -184,6 +186,8 @@ pub struct SurgePilotApp {
     dns: dns::Panel,
     subs: subscriptions::Panel,
     backups_panel: backups::Panel,
+    export_panel: export::Panel,
+    import_panel: export::ImportPanel,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -243,6 +247,8 @@ pub struct SurgePilotApp {
     apps_scanning: bool,
     expanded_group_nodes: Option<String>,
     group_expand_seq: u64,
+    group_source_modal: Option<String>,
+    group_source_applying: bool,
     testing_group_id: Option<String>,
     traffic_loading: bool,
     zoom_start: f32,
@@ -520,6 +526,8 @@ impl SurgePilotApp {
             dns,
             subs,
             backups_panel,
+            export_panel: export::Panel::new(),
+            import_panel: export::ImportPanel::new(),
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -579,6 +587,8 @@ impl SurgePilotApp {
             apps_scanning: false,
             expanded_group_nodes: None,
             group_expand_seq: 0,
+            group_source_modal: None,
+            group_source_applying: false,
             testing_group_id: None,
             traffic_loading: false,
             zoom_start: 0.0,
@@ -734,6 +744,7 @@ impl SurgePilotApp {
     pub(super) fn switch_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
         if self.active_view != view {
             self.subs.replacement = None;
+            self.subs.deferred_replacement = None;
             self.active_view = view;
             self.view_transition_seq = self.view_transition_seq.wrapping_add(1);
             // Stop any prior LiveTraffic polling loop immediately on view change
@@ -3016,6 +3027,58 @@ impl SurgePilotApp {
                         )
                         .child(
                             h_flex()
+                                .id("tb-final-import")
+                                .test_support()
+                                .h(px(30.))
+                                .px_2p5()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .bg(p.surface)
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(p.fg_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_import_picker(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::FolderOpen)
+                                        .size(px(12.))
+                                        .text_color(p.fg_muted),
+                                )
+                                .child("导入配置"),
+                        )
+                        .child(
+                            h_flex()
+                                .id("tb-final-export")
+                                .test_support()
+                                .h(px(30.))
+                                .px_2p5()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .bg(p.surface)
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(p.fg_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_export_modal(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .size(px(12.))
+                                        .text_color(p.fg_muted),
+                                )
+                                .child("导出配置"),
+                        )
+                        .child(
+                            h_flex()
                                 .id("tb-copy-final")
                                 .test_support()
                                 .h(px(30.))
@@ -3595,6 +3658,9 @@ impl Render for SurgePilotApp {
         let floating_draft = self.render_floating_draft_bar(p, cx);
         let toast = self.render_toast(p, cx);
         let readonly_banner = self.render_readonly_banner(p);
+        let export_modal = self.render_export_modal(p, cx);
+        let import_modal = self.render_import_modal(p, cx);
+        let group_source_modal = self.render_group_source_modal(p, cx);
 
         h_flex()
             .key_context("SurgePilot")
@@ -3661,6 +3727,18 @@ impl Render for SurgePilotApp {
                 this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.group_source_modal.is_some() {
+                    this.close_group_source_modal(cx);
+                    return;
+                }
+                if this.import_panel.open {
+                    this.close_import_modal(cx);
+                    return;
+                }
+                if this.export_panel.open {
+                    this.close_export_modal(cx);
+                    return;
+                }
                 if this.bundles_open {
                     this.bundles_open = false;
                     this.selected_bundle_id = None;
@@ -3738,5 +3816,8 @@ impl Render for SurgePilotApp {
                     .children(floating_draft)
                     .children(toast),
             )
+            .children(export_modal)
+            .children(import_modal)
+            .children(group_source_modal)
     }
 }

@@ -128,7 +128,7 @@ struct BackupMeta {
     note: String,
 }
 
-fn surge_profiles_dir() -> PathBuf {
+pub(crate) fn surge_profiles_dir() -> PathBuf {
     if super::mihomo::is_mihomo_backend() {
         return super::mihomo::config_dir();
     }
@@ -137,7 +137,7 @@ fn surge_profiles_dir() -> PathBuf {
         .join("Library/Application Support/Surge/Profiles")
 }
 
-fn managed_backups_dir() -> PathBuf {
+pub(crate) fn managed_backups_dir() -> PathBuf {
     support().join("backups")
 }
 
@@ -975,7 +975,7 @@ pub(crate) fn restore_backup_into_dir(
     })
 }
 
-fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = dst.parent().ok_or_else(|| "目标路径无效".to_string())?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("创建临时文件失败: {e}"))?;
@@ -989,7 +989,7 @@ fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn rollback_files(originals: &[(PathBuf, Option<Vec<u8>>)]) {
+pub(crate) fn rollback_files(originals: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, prev) in originals {
         match prev {
             Some(bytes) => {

@@ -39,6 +39,14 @@ scripts/screenshot.sh target/board/shot.png         # 后台离屏截图
 
 发布走 GitHub Releases + Homebrew tap（`B1anker/homebrew-tap`），仅 Apple Silicon。应用显示的版本取自 `CARGO_PKG_VERSION`，`Cargo.toml` 与 `Cargo.lock` 中 `surge-pilot` 的 `version` 必须同步。
 
+推荐在 Apple Silicon Mac 上先同步版本号并推送到 `main`，再运行一键脚本：
+
+```bash
+scripts/release.sh <version> [notes.md]
+```
+
+手动等价步骤：
+
 1. 改版本号：在 `main` 上同步更新 `Cargo.toml` 与 `Cargo.lock`，提交并推送（如 `Bump version to v0.2.0`）。
 2. 跑回归测试：`cargo test --locked`。
 3. 构建 DMG：`scripts/build-dmg.sh`，产物为 `target/dmg/Surge-Pilot-<version>-macos-$(uname -m).dmg`，使用 ad-hoc 签名（`codesign --force --sign -`）。
@@ -51,7 +59,15 @@ scripts/screenshot.sh target/board/shot.png         # 后台离屏截图
    ```
 
 6. 更新 tap：在 `B1anker/homebrew-tap` 的 `Casks/surge-pilot.rb` 中把 `version` 改为新版本，`sha256` 改为 `shasum -a 256` 算出的 DMG 摘要（URL 用 `v#{version}` 自动拼接，无需修改），提交并推送。
-7. 本机升级并核对：`brew update && brew upgrade --cask b1anker/tap/surge-pilot`，确认 `/Applications/Surge Pilot.app/Contents/Info.plist` 的 `CFBundleShortVersionString` 与新版本一致。应用未签名，首次打开被 Gatekeeper 拦截时到「系统设置 → 隐私与安全性」点「仍要打开」。
+7. 本机升级并核对：`git -C "$(brew --repo b1anker/tap)" pull --ff-only && brew upgrade --cask b1anker/tap/surge-pilot`，确认 `/Applications/Surge Pilot.app/Contents/Info.plist` 的 `CFBundleShortVersionString` 与新版本一致。应用未签名，首次打开被 Gatekeeper 拦截时到「系统设置 → 隐私与安全性」点「仍要打开」。
+
+## 避坑约定
+
+- **提 PR 前必须先过 `cargo test --locked`**：禁止未编译/未测就提 PR 或让用户拉取验证。在远程 Linux 环境链接失败时，先安装 `libxkbcommon-dev libxkbcommon-x11-dev`。仓库 `.github/workflows/ci.yml` 会在 macOS runner 上自动校验 PR。
+- **避免在持有 `.lock` 时派生子进程**：目录/文件复制优先使用纯 Rust（如 `std::fs::copy`），不要在持有文件锁时调用 `Command::new("cp")`，以免触发 macOS 并发测试 `flock` 竞态及 BSD/GNU 参数差异。
+- **命令必须自包含**：给用户本机终端执行的命令避免多行 `cat <<'EOF'` heredoc 和跨行临时环境变量（如先设 `$TAP_DIR` 再引用）；优先用 `--notes "..."` 或脚本文件。
+- **不要用 `brew untap` 刷新 tap**：`brew untap` 会连带卸载已安装的 `Surge Pilot.app`。刷新 tap 请用 `git -C "$(brew --repo b1anker/tap)" pull --ff-only`，未生效时改用 `brew reinstall --cask b1anker/tap/surge-pilot`。
+- **Token 权限边界**：远程环境若无 `B1anker/homebrew-tap` 写权限（HTTP 403），由本机完成 tap 更新。
 
 ## 提交约定
 

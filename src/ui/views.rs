@@ -2946,6 +2946,9 @@ impl SurgePilotApp {
                 let gid_filter = g.id.clone();
                 let gid_expand = g.id.clone();
                 let gid_test = g.id.clone();
+                let gid_source = g.id.clone();
+                let is_select_group = g.kind.contains("手动选择")
+                    || g.kind.to_ascii_lowercase().contains("select");
 
                 let node_pills: Vec<_> = if is_expanded {
                     g.options
@@ -3075,17 +3078,54 @@ impl SurgePilotApp {
                                     .items_center()
                                     .gap_2()
                                     .flex_shrink_0()
-                                    .when(!is_builtin && self.surge_cli_ready, |el| {
+                                    .when(!is_builtin && is_select_group, |el| {
                                         el.child(
                                             h_flex()
-                                                .id(SharedString::from(format!("grp-test-{idx}")))
-                                                .px_2p5()
+                                                .id(SharedString::from(format!("grp-source-{idx}")))
+                                                .test_support()
+                                                .w(px(92.))
                                                 .py_1p5()
                                                 .rounded_lg()
                                                 .border_1()
                                                 .border_color(p.border_strong)
                                                 .bg(p.surface)
                                                 .items_center()
+                                                .justify_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.fg)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(p.surface_hover).border_color(p.accent)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_group_source_modal(
+                                                        gid_source.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Globe)
+                                                        .size(px(12.))
+                                                        .text_color(p.accent),
+                                                )
+                                                .child("切换订阅"),
+                                        )
+                                    })
+                                    .when(!is_builtin && self.surge_cli_ready, |el| {
+                                        el.child(
+                                            h_flex()
+                                                .id(SharedString::from(format!("grp-test-{idx}")))
+                                                .test_support()
+                                                .w(px(92.))
+                                                .py_1p5()
+                                                .rounded_lg()
+                                                .border_1()
+                                                .border_color(p.border_strong)
+                                                .bg(p.surface)
+                                                .items_center()
+                                                .justify_center()
                                                 .gap_1p5()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
@@ -3124,14 +3164,17 @@ impl SurgePilotApp {
                                         )
                                     })
                                     .child(
-                                        div()
+                                        h_flex()
                                             .id(SharedString::from(format!("grp-view-rules-{idx}")))
-                                            .px_2p5()
+                                            .test_support()
+                                            .w(px(118.))
                                             .py_1p5()
                                             .rounded_lg()
                                             .border_1()
                                             .border_color(gcol.opacity(0.28))
                                             .bg(gcol.opacity(0.09))
+                                            .items_center()
+                                            .justify_center()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(gcol)
@@ -3149,13 +3192,15 @@ impl SurgePilotApp {
                                         el.child(
                                             h_flex()
                                                 .id(SharedString::from(format!("grp-nodes-{idx}")))
-                                                .px_2p5()
+                                                .test_support()
+                                                .w(px(92.))
                                                 .py_1p5()
                                                 .rounded_lg()
                                                 .border_1()
                                                 .border_color(p.border_strong)
                                                 .bg(p.surface)
                                                 .items_center()
+                                                .justify_center()
                                                 .gap_1()
                                                 .text_xs()
                                                 .text_color(p.fg_secondary)
@@ -3697,67 +3742,6 @@ impl SurgePilotApp {
                                 .child("含私有链接与节点凭据，请勿分享"),
                         )
                     }),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .id("toggle-private-links")
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.surface)
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(p.fg)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover).border_color(p.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_private_links = !this.show_private_links;
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(if self.show_private_links {
-                                    IconName::EyeOff
-                                } else {
-                                    IconName::Eye
-                                })
-                                .size(px(12.))
-                                .text_color(p.fg_muted),
-                            )
-                            .child(if self.show_private_links {
-                                "隐藏私有链接"
-                            } else {
-                                "显示私有链接"
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .id("copy-final-config")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_lg()
-                            .bg(p.primary_bg())
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.accent_fg)
-                            .shadow(p.accent_shadows())
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.primary_bg_hover()))
-                            .on_click(cx.listener(|this, _, _, cx| this.copy_final_config(cx)))
-                            .child(
-                                Icon::new(IconName::Copy)
-                                    .size(px(12.))
-                                    .text_color(p.accent_fg),
-                            )
-                            .child("复制完整配置"),
-                    ),
             );
 
         let body: AnyElement = if config.is_empty() {
