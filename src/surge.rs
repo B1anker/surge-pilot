@@ -298,6 +298,29 @@ pub fn explain_domain_via_cli(domain: &str) -> Result<RouteExplain, String> {
 
     Ok(parse_explanation(&stdout, &clean))
 }
+fn strip_rule_comment(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let mut in_quotes = false;
+    let mut field_start = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => field_start = idx + 1,
+            b'#' if !in_quotes => {
+                let is_directive = bytes.get(idx + 1) == Some(&b'!');
+                let preceded_by_ws = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
+                let in_url_field = trimmed[field_start..idx].contains("://");
+                if is_directive || preceded_by_ws || !in_url_field {
+                    return trimmed[..idx].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
 fn parse_explanation(stdout: &str, clean: &str) -> RouteExplain {
     let mut path = false;
     let mut matched_rule = String::new();
@@ -311,7 +334,7 @@ fn parse_explanation(stdout: &str, clean: &str) -> RouteExplain {
     for line in stdout.lines() {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("Matched rule:") {
-            let raw_rule = rest.split("#!").next().unwrap_or(rest).trim();
+            let raw_rule = strip_rule_comment(rest);
             let raw_parts = split_surge_csv(raw_rule);
             if raw_parts
                 .first()

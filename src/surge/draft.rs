@@ -962,6 +962,38 @@ Notes:\n\
         assert_eq!(china.final_node, "DIRECT (DIRECT)");
         assert_eq!(china.rule_source, "SurgePilot.dconf:123");
 
+        let direct_commented = parse_explanation(
+            "Matched rule: DOMAIN,user.tagss14.pro,DIRECT # 域名快捷分流\n\
+Rule source: SurgePilot.dconf:20\n\
+Decision path:\n\
+  (no group resolution involved)\n\
+Final policy: DIRECT (DIRECT)\n",
+            "user.tagss14.pro",
+        );
+        assert_eq!(direct_commented.policy_group, "DIRECT");
+        assert_eq!(
+            direct_commented.matched_rule,
+            "DOMAIN,user.tagss14.pro,DIRECT"
+        );
+        assert_eq!(direct_commented.final_node, "DIRECT (DIRECT)");
+
+        assert_eq!(
+            parse_explanation(
+                "Matched rule: DOMAIN,example.com,REJECT#inline\nFinal policy: REJECT (REJECT)",
+                "example.com",
+            )
+            .policy_group,
+            "REJECT"
+        );
+        assert_eq!(
+            parse_explanation(
+                "Matched rule: RULE-SET,https://a.org/list.txt#v1,DIRECT # 备注\nFinal policy: DIRECT (DIRECT)",
+                "example.com",
+            )
+            .policy_group,
+            "DIRECT"
+        );
+
         assert_eq!(
             safe_ruleset_display_name(
                 "https://testingcf.jsdelivr.net/gh/blackmatrix7/ChinaMax.list"

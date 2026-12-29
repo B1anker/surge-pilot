@@ -547,11 +547,29 @@ mod tests {
                         return Err("mock failure".into());
                     }
                     let w = self.workspace();
-                    let group = &w
-                        .find_active_override(host, RuleType::Domain)
-                        .unwrap()
-                        .group;
-                    format!("Decision path:\n  {group} (select) -> HK\nFinal policy: HK")
+                    let rule = w.find_active_override(host, RuleType::Domain).unwrap();
+                    let group = &rule.group;
+                    if matches!(group.as_str(), "DIRECT" | "REJECT" | "REJECT-TINYGIF") {
+                        let mut line = format!(
+                            "{},{},{}",
+                            rule.rule_type.as_surge_keyword(),
+                            rule.value,
+                            rule.group
+                        );
+                        if !rule.extra_flags.is_empty() {
+                            line.push(',');
+                            line.push_str(&rule.extra_flags);
+                        }
+                        if !rule.note.is_empty() {
+                            line.push_str(" # ");
+                            line.push_str(&rule.note);
+                        }
+                        format!(
+                            "Matched rule: {line}\nDecision path:\n  (no group resolution involved)\nFinal policy: {group} ({group})"
+                        )
+                    } else {
+                        format!("Decision path:\n  {group} (select) -> HK\nFinal policy: HK")
+                    }
                 }
                 _ => panic!("unexpected command"),
             })
@@ -600,6 +618,18 @@ mod tests {
         assert_eq!(f.workspace().rules, old);
         let module = fs::read_to_string(f.dir.path().join("SurgePilot.sgmodule")).unwrap();
         assert!(module.contains("DOMAIN-SUFFIX,github.com,XFX\n"));
+    }
+
+    #[test]
+    fn live_domain_direct_with_note() {
+        let f = Fake::setup();
+        let mut w = f.workspace();
+        let old = w.rules.clone();
+        w.upsert_rule("user.tagss14.pro", RuleType::Domain, "DIRECT", "");
+        let verified = w.commit_with(&old, &f).unwrap();
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].policy_group, "DIRECT");
+        assert_eq!(verified[0].matched_rule, "DOMAIN,user.tagss14.pro,DIRECT");
     }
 
     #[test]
