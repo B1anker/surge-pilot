@@ -403,11 +403,26 @@ impl SurgeWorkspace {
                 }
                 let text = api.run(&["rule", "explain", &q])?;
                 let info = parse_explanation(&text, &q);
+                let dns_failed_final = info.is_final_fallback()
+                    && text.lines().any(|l| {
+                        l.trim()
+                            .eq_ignore_ascii_case("DNS lookup failed, use FINAL rule")
+                    });
+                if dns_failed_final {
+                    continue;
+                }
                 if info.policy_group != group
                     || info.final_node.is_empty()
                     || info.final_node.contains("SUBSTITUTE")
                 {
-                    return Err(format!("{q} 未命中预期策略 {group}"));
+                    let actual = if !info.matched_rule.is_empty() {
+                        format!("（实际命中 {}）", info.matched_rule)
+                    } else if !info.policy_group.is_empty() {
+                        format!("（实际命中策略 {}）", info.policy_group)
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!("{q} 未命中预期策略 {group}{actual}"));
                 }
                 verified.push(info)
             }
@@ -630,6 +645,39 @@ mod tests {
         assert_eq!(verified.len(), 1);
         assert_eq!(verified[0].policy_group, "DIRECT");
         assert_eq!(verified[0].matched_rule, "DOMAIN,user.tagss14.pro,DIRECT");
+    }
+
+    #[test]
+    fn live_domain_suffix_allows_dns_failed_final_short_circuit() {
+        struct DnsFailedFake(Fake);
+        impl Backend for DnsFailedFake {
+            fn run(&self, args: &[&str]) -> Result<String> {
+                if let ["rule", "explain", "feishucdn.com"] = args {
+                    return Ok(
+                        "Matched rule: FINAL,Proxy,dns-failed\n\
+Rule source: AI.conf:5\n\
+Decision path:\n  Proxy (select) -> HK\n\
+Final policy: HK\n\
+Notes:\n  Rule evaluating requires DNS lookup for rule: RULE-SET LAN\n  \
+DNS lookup for feishucdn.com completed in 270.4ms, error: Empty DNS answer\n  \
+DNS lookup failed, use FINAL rule"
+                            .into(),
+                    );
+                }
+                self.0.run(args)
+            }
+        }
+        let f = DnsFailedFake(Fake::setup());
+        let mut w = f.0.workspace();
+        let old = w.rules.clone();
+        w.upsert_rule("feishucdn.com", RuleType::DomainSuffix, "DIRECT", "");
+        let verified = w.commit_with(&old, &f).unwrap();
+        assert!(verified.is_empty());
+        assert!(
+            fs::read_to_string(f.0.dir.path().join("AI.conf"))
+                .unwrap()
+                .contains("DOMAIN-SUFFIX,feishucdn.com,DIRECT,extended-matching")
+        );
     }
 
     #[test]
