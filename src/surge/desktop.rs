@@ -1,8 +1,8 @@
-//! Windows self-install (user-local directory + shortcuts) and self-update from
-//! GitHub Releases, plus pure-Rust helpers shared with tests.
+//! Cross-platform self-update from GitHub Releases (macOS `.dmg` and Windows
+//! `.zip`), plus pure-Rust helpers shared with tests.
 //!
-//! mihomo runs independently from the GUI process; restarting Surge Pilot for an
-//! update never stops mihomo or interrupts proxy/TUN traffic.
+//! Proxy cores (Surge / mihomo) run independently from the GUI process;
+//! restarting Surge Pilot for an update never interrupts proxy traffic.
 
 use std::fs;
 use std::io::Read;
@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::platform;
+#[cfg(target_os = "windows")]
 use crate::surge::mihomo::autostart::base64_utf16le;
 use crate::surge::mihomo::http::quiet_command;
 
@@ -120,8 +121,12 @@ fn extract_sha256_digest(value: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
-/// Parses a GitHub release JSON body and picks the Windows x86_64 zip asset.
-pub fn parse_windows_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
+fn parse_release_json_with(
+    body: &[u8],
+    exact_name: impl Fn(&str) -> String,
+    fuzzy_match: impl Fn(&str) -> bool,
+    missing_err: impl Fn(&str) -> String,
+) -> Result<UpdateInfo, String> {
     let val: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("解析 GitHub Release JSON 失败: {e}"))?;
     if let Some(msg) = val.get("message").and_then(|m| m.as_str()) {
@@ -148,7 +153,7 @@ pub fn parse_windows_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
         .and_then(|a| a.as_array())
         .unwrap_or(&empty);
 
-    let exact = format!("Surge-Pilot-{version}-windows-x86_64.zip").to_ascii_lowercase();
+    let exact = exact_name(&version).to_ascii_lowercase();
     let mut picked: Option<&serde_json::Value> = None;
     for want_exact in [true, false] {
         for a in assets {
@@ -157,9 +162,7 @@ pub fn parse_windows_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
             let matches = if want_exact {
                 lower == exact
             } else {
-                lower.ends_with(".zip")
-                    && lower.contains("windows")
-                    && (lower.contains("x86_64") || lower.contains("x64"))
+                fuzzy_match(&lower)
             };
             if matches {
                 picked = Some(a);
@@ -171,7 +174,7 @@ pub fn parse_windows_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
         }
     }
     let Some(asset) = picked else {
-        return Err(format!("Release {tag} 暂未找到 Windows x86_64 压缩包资产"));
+        return Err(missing_err(&tag));
     };
     let asset_url = asset
         .get("browser_download_url")
@@ -183,7 +186,7 @@ pub fn parse_windows_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
         return Err("资产下载地址不是 HTTPS，已拒绝".to_string());
     }
     Ok(UpdateInfo {
-        tag: tag.clone(),
+        tag,
         version,
         html_url,
         asset_name: asset
@@ -197,8 +200,36 @@ pub fn parse_windows_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
     })
 }
 
-/// Fetches the latest release from GitHub and returns it (even if not newer).
-pub fn fetch_latest_windows_release() -> Result<UpdateInfo, String> {
+/// Parses a GitHub release JSON body and picks the Windows x86_64 zip asset.
+pub fn parse_windows_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
+    parse_release_json_with(
+        body,
+        |version| format!("Surge-Pilot-{version}-windows-x86_64.zip"),
+        |lower| {
+            lower.ends_with(".zip")
+                && lower.contains("windows")
+                && (lower.contains("x86_64") || lower.contains("x64"))
+        },
+        |tag| format!("Release {tag} 暂未找到 Windows x86_64 压缩包资产"),
+    )
+}
+
+/// Parses a GitHub release JSON body and picks the macOS Apple Silicon DMG asset.
+pub fn parse_macos_release_json(body: &[u8]) -> Result<UpdateInfo, String> {
+    parse_release_json_with(
+        body,
+        |version| format!("Surge-Pilot-{version}-macos-arm64.dmg"),
+        |lower| {
+            lower.ends_with(".dmg")
+                && lower.contains("macos")
+                && (lower.contains("arm64") || lower.contains("aarch64"))
+        },
+        |tag| format!("Release {tag} 暂未找到 macOS Apple Silicon DMG 资产"),
+    )
+}
+
+/// Fetches the latest release from GitHub for the current platform (even if not newer).
+pub fn fetch_latest_release() -> Result<UpdateInfo, String> {
     let mut last_err = String::new();
     for attempt in 0..2 {
         if attempt > 0 {
@@ -227,7 +258,7 @@ pub fn fetch_latest_windows_release() -> Result<UpdateInfo, String> {
             .stdin(Stdio::null())
             .output();
         let Ok(out) = out else {
-            last_err = "调用 curl 失败（系统缺少 curl.exe？）".to_string();
+            last_err = "调用 curl 失败（系统缺少 curl？）".to_string();
             continue;
         };
         if !out.status.success() {
@@ -257,7 +288,11 @@ pub fn fetch_latest_windows_release() -> Result<UpdateInfo, String> {
             }
             return Err(last_err);
         }
-        return parse_windows_release_json(body);
+        return if cfg!(target_os = "macos") {
+            parse_macos_release_json(body)
+        } else {
+            parse_windows_release_json(body)
+        };
     }
     Err(if last_err.is_empty() {
         "获取最新版本信息失败".to_string()
@@ -266,8 +301,8 @@ pub fn fetch_latest_windows_release() -> Result<UpdateInfo, String> {
     })
 }
 
-pub fn check_latest_windows_update() -> Result<Option<UpdateInfo>, String> {
-    let latest = fetch_latest_windows_release()?;
+pub fn check_latest_update() -> Result<Option<UpdateInfo>, String> {
+    let latest = fetch_latest_release()?;
     if version_is_newer(&latest.tag, env!("CARGO_PKG_VERSION")) {
         Ok(Some(latest))
     } else {
@@ -422,14 +457,114 @@ pub fn extract_app_zip(zip_path: &Path, out_dir: &Path) -> Result<PathBuf, Strin
     Ok(out_exe)
 }
 
-/// Downloads the update zip, verifies size + SHA-256 (when GitHub supplies a
-/// digest), and extracts the new exe into `<staging_root>/stage-<version>/`.
+#[cfg(target_os = "macos")]
+fn is_valid_macho_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    matches!(
+        magic,
+        [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    )
+}
+
+/// Mounts a verified macOS DMG, validates the bundled `Surge Pilot.app` binary,
+/// and copies the `.app` bundle into `out_dir/Surge Pilot.app` via `ditto`.
+#[cfg(target_os = "macos")]
+pub fn extract_app_dmg(dmg_path: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("创建更新解压目录失败: {e}"))?;
+    let mount_dir = out_dir.join("mnt");
+    let _ = fs::remove_dir_all(&mount_dir);
+    fs::create_dir_all(&mount_dir).map_err(|e| format!("创建 DMG 挂载目录失败: {e}"))?;
+
+    let attach = quiet_command("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mount_dir)
+        .arg(dmg_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("挂载 DMG 失败: {e}"))?;
+    if !attach.status.success() {
+        let _ = fs::remove_dir_all(&mount_dir);
+        let err = String::from_utf8_lossy(&attach.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "挂载更新 DMG 失败".to_string()
+        } else {
+            format!("挂载更新 DMG 失败：{err}")
+        });
+    }
+
+    let result = (|| -> Result<PathBuf, String> {
+        let preferred = mount_dir.join("Surge Pilot.app");
+        let src_app = if preferred.is_dir() {
+            preferred
+        } else {
+            fs::read_dir(&mount_dir)
+                .map_err(|e| format!("读取 DMG 内容失败: {e}"))?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .find(|p| p.is_dir() && p.extension().is_some_and(|ext| ext == "app"))
+                .ok_or_else(|| "更新 DMG 内未找到 Surge Pilot.app，已取消更新".to_string())?
+        };
+        let bin = src_app.join("Contents/MacOS/surge-pilot");
+        let meta = fs::metadata(&bin)
+            .map_err(|_| "更新包内缺少 Contents/MacOS/surge-pilot，已拒绝".to_string())?;
+        if meta.len() < 512 || meta.len() > MAX_EXE_BYTES {
+            return Err(format!("更新包内主程序大小异常（{} 字节），已拒绝", meta.len()));
+        }
+        let mut header = [0u8; 4];
+        fs::File::open(&bin)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .map_err(|e| format!("读取更新包主程序失败: {e}"))?;
+        if !is_valid_macho_header(&header) {
+            return Err("更新包内的文件不是有效的 macOS 可执行文件，已拒绝".to_string());
+        }
+
+        let staged_app = out_dir.join("Surge Pilot.app");
+        let _ = fs::remove_dir_all(&staged_app);
+        let copy = quiet_command("ditto")
+            .arg(&src_app)
+            .arg(&staged_app)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("复制更新应用失败: {e}"))?;
+        if !copy.status.success() {
+            let err = String::from_utf8_lossy(&copy.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "复制更新应用包失败".to_string()
+            } else {
+                format!("复制更新应用包失败：{err}")
+            });
+        }
+        Ok(staged_app)
+    })();
+
+    let _ = quiet_command("hdiutil")
+        .args(["detach", "-force"])
+        .arg(&mount_dir)
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_dir_all(&mount_dir);
+    if result.is_ok() {
+        let _ = fs::remove_file(dmg_path);
+    }
+    result
+}
+
+/// Downloads the update archive (`.dmg` on macOS, `.zip` on Windows), verifies
+/// size + SHA-256 (when GitHub supplies a digest), and stages the new app into
+/// `<staging_root>/stage-<version>/`.
 pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<PathBuf, String> {
     if info.asset_url.is_empty() {
         return Err("更新资产缺少下载地址".to_string());
     }
     fs::create_dir_all(staging_root).map_err(|e| format!("创建更新缓存目录失败: {e}"))?;
-    // Clean older staging directories so old 25 MB zips don't accumulate.
+    // Clean older staging directories so old installers don't accumulate.
     if let Ok(entries) = fs::read_dir(staging_root) {
         for entry in entries.filter_map(|e| e.ok()) {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -445,7 +580,12 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
         .collect();
     let stage_dir = staging_root.join(format!("stage-{safe_tag}"));
     fs::create_dir_all(&stage_dir).map_err(|e| format!("创建本次更新目录失败: {e}"))?;
-    let zip_path = stage_dir.join("package.zip");
+    let pkg_name = if cfg!(target_os = "macos") {
+        "package.dmg"
+    } else {
+        "package.zip"
+    };
+    let pkg_path = stage_dir.join(pkg_name);
 
     let out = quiet_command(platform::curl_bin())
         .args([
@@ -464,7 +604,7 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
             "Surge-Pilot",
             "-o",
         ])
-        .arg(&zip_path)
+        .arg(&pkg_path)
         .arg(&info.asset_url)
         .stdin(Stdio::null())
         .output()
@@ -477,7 +617,7 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
             format!("下载更新包失败：{err}")
         });
     }
-    let len = fs::metadata(&zip_path)
+    let len = fs::metadata(&pkg_path)
         .map_err(|e| format!("读取下载的更新包失败: {e}"))?
         .len();
     if info.asset_size > 0 && len != info.asset_size {
@@ -487,14 +627,21 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
         ));
     }
     if let Some(expected) = info.sha256.as_deref() {
-        let bytes = fs::read(&zip_path).map_err(|e| format!("读取更新包计算校验和失败: {e}"))?;
+        let bytes = fs::read(&pkg_path).map_err(|e| format!("读取更新包计算校验和失败: {e}"))?;
         let actual = sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_dir_all(&stage_dir);
             return Err("更新包 SHA-256 校验不一致，已丢弃（不会安装）".to_string());
         }
     }
-    extract_app_zip(&zip_path, &stage_dir)
+    #[cfg(target_os = "macos")]
+    {
+        extract_app_dmg(&pkg_path, &stage_dir)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        extract_app_zip(&pkg_path, &stage_dir)
+    }
 }
 
 pub fn strip_utf8_bom(s: &str) -> &str {
@@ -578,54 +725,160 @@ pub fn update_apply_script() -> &'static str {
      }"
 }
 
+/// Resolves the enclosing `.app` bundle path when running from a macOS app bundle
+/// (e.g. `/Applications/Surge Pilot.app/Contents/MacOS/surge-pilot` -> `/Applications/Surge Pilot.app`).
+pub fn current_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension().and_then(|s| s.to_str()) != Some("app") {
+        return None;
+    }
+    Some(app_dir.to_path_buf())
+}
+
+/// Fixed POSIX shell updater script for macOS. Runs detached after the GUI exits:
+/// waits for the old PID, backs up the existing `.app`, copies the staged `.app`
+/// into place with `ditto`, clears quarantine attributes, writes OK/ERR, and relaunches.
+pub fn macos_update_apply_script() -> &'static str {
+    "set -eu\n\
+     old_pid=\"$SP_OLD_PID\"\n\
+     new_app=\"$SP_NEW_APP\"\n\
+     target_app=\"$SP_TARGET_APP\"\n\
+     res=\"$SP_RESULT_FILE\"\n\
+     backup=\"${target_app}.sp-old-$$\"\n\
+     i=0\n\
+     while kill -0 \"$old_pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do\n\
+       sleep 0.3\n\
+       i=$((i + 1))\n\
+     done\n\
+     sleep 0.3\n\
+     fail() {\n\
+       printf 'ERR: %s\\n' \"$1\" > \"$res\"\n\
+       if [ -d \"$backup\" ] && [ ! -d \"$target_app\" ]; then\n\
+         mv \"$backup\" \"$target_app\" 2>/dev/null || true\n\
+       fi\n\
+       if [ -d \"$target_app\" ]; then\n\
+         open -n \"$target_app\" 2>/dev/null || true\n\
+       fi\n\
+       exit 1\n\
+     }\n\
+     rm -rf \"$backup\" 2>/dev/null || true\n\
+     if [ -d \"$target_app\" ]; then\n\
+       mv \"$target_app\" \"$backup\" || fail '无法备份旧版本应用（目录权限不足）'\n\
+     fi\n\
+     if ! ditto \"$new_app\" \"$target_app\"; then\n\
+       rm -rf \"$target_app\" 2>/dev/null || true\n\
+       fail '无法写入新版本应用'\n\
+     fi\n\
+     xattr -dr com.apple.quarantine \"$target_app\" 2>/dev/null || true\n\
+     rm -rf \"$backup\" 2>/dev/null || true\n\
+     printf 'OK\\n' > \"$res\"\n\
+     open -n \"$target_app\"\n"
+}
+
 /// Prepares the detached updater and records `pending_version` so the relaunched
 /// app can report whether the update landed. Caller must quit the GUI afterwards.
-pub fn spawn_apply_update(staged_exe: &Path, new_version: &str) -> Result<(), String> {
-    if !cfg!(target_os = "windows") {
-        return Err("自动更新目前支持 Windows 版；macOS 请使用 Homebrew 更新".to_string());
+pub fn spawn_apply_update(staged_path: &Path, new_version: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !staged_path.is_dir() {
+            return Err(format!("待更新应用包不存在: {}", staged_path.display()));
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+        let target_app = current_macos_app_bundle(&exe).ok_or_else(|| {
+            "当前不是从 Surge Pilot.app 运行，请打开已安装的应用或使用 Homebrew 更新".to_string()
+        })?;
+        let target_parent = target_app.parent().ok_or("当前应用路径无父目录")?;
+        let probe = target_parent.join(format!(".sp-update-probe-{}.tmp", std::process::id()));
+        fs::write(&probe, b"ok").map_err(|e| {
+            format!(
+                "当前应用所在目录（{}）不可写：{e}，请检查权限或用 Homebrew 更新",
+                target_parent.display()
+            )
+        })?;
+        let _ = fs::remove_file(&probe);
+
+        let stage_dir = staged_path.parent().ok_or("更新暂存路径无效")?;
+        let result_file = stage_dir.join("apply-result.txt");
+        let _ = fs::remove_file(&result_file);
+
+        let mut st = read_update_state();
+        st.pending_version = new_version.to_string();
+        st.previous_version = env!("CARGO_PKG_VERSION").to_string();
+        write_update_state(&st);
+
+        std::process::Command::new("/bin/sh")
+            .args(["-c", macos_update_apply_script()])
+            .env("SP_OLD_PID", std::process::id().to_string())
+            .env("SP_NEW_APP", staged_path)
+            .env("SP_TARGET_APP", &target_app)
+            .env("SP_RESULT_FILE", &result_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动更新脚本失败: {e}"))?;
+        Ok(())
     }
-    if !staged_exe.is_file() {
-        return Err(format!("待更新文件不存在: {}", staged_exe.display()));
+
+    #[cfg(target_os = "windows")]
+    {
+        if !staged_path.is_file() {
+            return Err(format!("待更新文件不存在: {}", staged_path.display()));
+        }
+        let target = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+        let target_dir = target.parent().ok_or("当前程序路径无父目录")?;
+
+        let probe = target_dir.join(format!(".sp-update-probe-{}.tmp", std::process::id()));
+        fs::write(&probe, b"ok")
+            .map_err(|e| format!("当前程序所在目录不可写（{e}），请先点「安装到本机」再更新"))?;
+        let _ = fs::remove_file(&probe);
+
+        let stage_dir = staged_path.parent().ok_or("更新暂存路径无效")?;
+        let result_file = stage_dir.join("apply-result.txt");
+        let _ = fs::remove_file(&result_file);
+
+        let mut st = read_update_state();
+        st.pending_version = new_version.to_string();
+        st.previous_version = env!("CARGO_PKG_VERSION").to_string();
+        write_update_state(&st);
+
+        let readme_src = stage_dir.join("README-Windows.md");
+        let b64 = base64_utf16le(update_apply_script());
+        quiet_command("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &b64,
+            ])
+            .env("SP_OLD_PID", std::process::id().to_string())
+            .env("SP_NEW_EXE", staged_path)
+            .env("SP_TARGET_EXE", &target)
+            .env("SP_RESULT_FILE", &result_file)
+            .env("SP_README_SRC", &readme_src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动更新程序失败: {e}"))?;
+        Ok(())
     }
-    let target = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-    let target_dir = target.parent().ok_or("当前程序路径无父目录")?;
 
-    let probe = target_dir.join(format!(".sp-update-probe-{}.tmp", std::process::id()));
-    fs::write(&probe, b"ok")
-        .map_err(|e| format!("当前程序所在目录不可写（{e}），请先点「安装到本机」再更新"))?;
-    let _ = fs::remove_file(&probe);
-
-    let stage_dir = staged_exe.parent().ok_or("更新暂存路径无效")?;
-    let result_file = stage_dir.join("apply-result.txt");
-    let _ = fs::remove_file(&result_file);
-
-    let mut st = read_update_state();
-    st.pending_version = new_version.to_string();
-    st.previous_version = env!("CARGO_PKG_VERSION").to_string();
-    write_update_state(&st);
-
-    let readme_src = stage_dir.join("README-Windows.md");
-    let b64 = base64_utf16le(update_apply_script());
-    quiet_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-EncodedCommand",
-            &b64,
-        ])
-        .env("SP_OLD_PID", std::process::id().to_string())
-        .env("SP_NEW_EXE", staged_exe)
-        .env("SP_TARGET_EXE", &target)
-        .env("SP_RESULT_FILE", &result_file)
-        .env("SP_README_SRC", &readme_src)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("启动更新程序失败: {e}"))?;
-    Ok(())
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (staged_path, new_version);
+        Err("当前系统暂不支持应用内自动更新".to_string())
+    }
 }
 
 /// After a restart, returns a one-time status message if a self-update just ran.
@@ -644,7 +897,11 @@ pub fn take_post_update_notice_at(support_dir: &Path, current_version: &str) -> 
     st.previous_version.clear();
     write_update_state_to(support_dir, &st);
     if pending.trim_start_matches('v') == current_version.trim_start_matches('v') {
-        Some(format!("已自动更新到 v{current_version}（mihomo 内核未受影响）"))
+        if cfg!(target_os = "windows") {
+            Some(format!("已自动更新到 v{current_version}（mihomo 内核未受影响）"))
+        } else {
+            Some(format!("已自动更新到 v{current_version}"))
+        }
     } else {
         let res_hint = fs::read_dir(support_dir.join("updates"))
             .ok()
@@ -861,6 +1118,55 @@ mod tests {
         let s = update_apply_script();
         assert!(s.contains("SP_OLD_PID") && s.contains("SP_NEW_EXE") && s.contains("SP_TARGET_EXE"));
         assert!(s.contains("Start-Process") && s.contains("Copy-Item"));
+    }
+
+    #[test]
+    fn parses_macos_release_asset_and_digest() {
+        let body = br#"{
+            "tag_name": "v0.3.9",
+            "html_url": "https://github.com/B1anker/surge-pilot/releases/tag/v0.3.9",
+            "assets": [
+                {"name": "Surge-Pilot-0.3.9-windows-x86_64.zip", "browser_download_url": "https://github.com/x/w.zip", "size": 10},
+                {
+                    "name": "Surge-Pilot-0.3.9-macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/B1anker/surge-pilot/releases/download/v0.3.9/Surge-Pilot-0.3.9-macos-arm64.dmg",
+                    "size": 14000000,
+                    "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+                }
+            ]
+        }"#;
+        let info = parse_macos_release_json(body).unwrap();
+        assert_eq!(info.version, "0.3.9");
+        assert_eq!(info.asset_name, "Surge-Pilot-0.3.9-macos-arm64.dmg");
+        assert_eq!(info.asset_size, 14000000);
+        assert_eq!(
+            info.sha256.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        let missing = br#"{"tag_name": "v0.3.9", "assets": [{"name": "Surge-Pilot-0.3.9-windows-x86_64.zip", "browser_download_url": "https://github.com/x/w.zip", "size": 10}]}"#;
+        assert!(parse_macos_release_json(missing).is_err());
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_from_exe_path() {
+        assert_eq!(
+            current_macos_app_bundle(Path::new(
+                "/Applications/Surge Pilot.app/Contents/MacOS/surge-pilot"
+            )),
+            Some(PathBuf::from("/Applications/Surge Pilot.app"))
+        );
+        assert_eq!(
+            current_macos_app_bundle(Path::new("/Users/me/code/target/debug/surge-pilot")),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_updater_script_uses_env_paths_and_relaunch() {
+        let s = macos_update_apply_script();
+        assert!(s.contains("SP_OLD_PID") && s.contains("SP_NEW_APP") && s.contains("SP_TARGET_APP"));
+        assert!(s.contains("ditto") && s.contains("open -n"));
     }
 }
 

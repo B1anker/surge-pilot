@@ -36,7 +36,7 @@ fn main() {
     attach_parent_console_for_cli(&args);
     if let Some(pos) = args.iter().position(|a| a == "--self-update-check") {
         let _ = pos;
-        match surge::desktop::check_latest_windows_update() {
+        match surge::desktop::check_latest_update() {
             Ok(Some(info)) => println!(
                 "发现新版本 {}：{} ({} bytes)",
                 info.tag, info.asset_name, info.asset_size
@@ -58,10 +58,10 @@ fn main() {
             std::process::exit(2);
         };
         let dir = std::path::PathBuf::from(dst);
-        let res = surge::desktop::check_latest_windows_update().and_then(|latest| {
+        let res = surge::desktop::check_latest_update().and_then(|latest| {
             let info = match latest {
                 Some(info) => info,
-                None => surge::desktop::fetch_latest_windows_release()?,
+                None => surge::desktop::fetch_latest_release()?,
             };
             surge::desktop::download_and_stage(&info, &dir)
         });

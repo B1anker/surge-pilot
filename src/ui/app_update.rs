@@ -70,10 +70,10 @@ impl SurgePilotApp {
         if self.app_update_panel.checking {
             return;
         }
-        if !cfg!(target_os = "windows") {
+        if !cfg!(any(target_os = "windows", target_os = "macos")) {
             if manual {
                 self.app_update_panel.note =
-                    Some("macOS 请用 Homebrew 更新".to_string());
+                    Some("当前系统暂不支持应用内自动更新".to_string());
             }
             cx.notify();
             return;
@@ -86,7 +86,7 @@ impl SurgePilotApp {
         cx.notify();
 
         let bg = cx.background_executor().clone();
-        let task = bg.spawn(async move { desktop::fetch_latest_windows_release() });
+        let task = bg.spawn(async move { desktop::fetch_latest_release() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -222,7 +222,7 @@ impl SurgePilotApp {
             let is_err = msg.contains("未完成");
             self.set_status(msg, is_err, cx);
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             if std::env::var_os("GPUI_KIT_DRIVER").is_none()
                 && desktop::should_auto_check(desktop::now_unix(), 12 * 3600)
@@ -428,7 +428,7 @@ impl SurgePilotApp {
                         "app-update-download",
                         if busy { "下载中…" } else { "下载更新" }.to_string(),
                         true,
-                        !busy && cfg!(target_os = "windows"),
+                        !busy && cfg!(any(target_os = "windows", target_os = "macos")),
                         busy,
                         Self::download_staged_update,
                     )),
