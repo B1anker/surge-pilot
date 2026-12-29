@@ -325,10 +325,17 @@ pub fn start_independent_core(config_path: &Path) -> Result<String, String> {
         }
     }
 
-    let yaml_text = fs::read_to_string(config_path).unwrap_or_default();
-    let needs_admin = cfg!(target_os = "windows") && super::autostart::yaml_tun_enabled(&yaml_text);
-    if needs_admin && !super::autostart::is_elevated() {
-        return start_independent_core_elevated(&core, &config_dir, config_path, &log_file_name(&config_dir));
+    #[cfg(target_os = "windows")]
+    {
+        let yaml_text = fs::read_to_string(config_path).unwrap_or_default();
+        if super::autostart::yaml_tun_enabled(&yaml_text) && !super::autostart::is_elevated() {
+            return start_independent_core_elevated(
+                &core,
+                &config_dir,
+                config_path,
+                &log_file_name(&config_dir),
+            );
+        }
     }
 
     let log_path = log_file_name(&config_dir);

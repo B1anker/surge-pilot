@@ -11,6 +11,7 @@ use std::os::unix::fs::DirBuilderExt;
 
 /// Builds a child process command that never opens a black console window on Windows.
 pub fn quiet_command(program: &str) -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(target_os = "windows")]
     {
