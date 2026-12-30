@@ -358,6 +358,67 @@ pub fn spinning_icon(id: impl Into<ElementId>, size: Pixels, color: Hsla) -> imp
         )
 }
 
+/// Crisp circular progress ring painted with GPUI `PathBuilder::stroke`.
+/// Draws a full circular track and a clockwise progress arc starting at 12 o'clock.
+pub fn progress_circle(
+    size: Pixels,
+    stroke: Pixels,
+    fraction: f32,
+    track: Hsla,
+    fill: Hsla,
+) -> AnyElement {
+    let clamped = fraction.clamp(0.0, 1.0);
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let cx_f = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy_f = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            let stroke_f = f32::from(stroke).max(1.0);
+            let r = (f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.5
+                - stroke_f * 0.5)
+                .max(1.0);
+            let steps = 48usize;
+            let start = -std::f32::consts::FRAC_PI_2;
+
+            let mut track_pb = PathBuilder::stroke(stroke);
+            for i in 0..=steps {
+                let angle = start + (i as f32 / steps as f32) * std::f32::consts::TAU;
+                let pt = point(px(cx_f + r * angle.cos()), px(cy_f + r * angle.sin()));
+                if i == 0 {
+                    track_pb.move_to(pt);
+                } else {
+                    track_pb.line_to(pt);
+                }
+            }
+            if let Ok(path) = track_pb.build() {
+                window.paint_path(path, track);
+            }
+
+            if clamped > 0.002 {
+                let arc_steps = ((steps as f32 * clamped).ceil() as usize).max(2);
+                let sweep = clamped * std::f32::consts::TAU;
+                let mut fill_pb = PathBuilder::stroke(stroke);
+                for i in 0..=arc_steps {
+                    let angle = start + (i as f32 / arc_steps as f32) * sweep;
+                    let pt = point(px(cx_f + r * angle.cos()), px(cy_f + r * angle.sin()));
+                    if i == 0 {
+                        fill_pb.move_to(pt);
+                    } else {
+                        fill_pb.line_to(pt);
+                    }
+                }
+                if let Ok(path) = fill_pb.build() {
+                    window.paint_path(path, fill);
+                }
+            }
+        },
+    )
+    .w(size)
+    .h(size)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
 /// Rotating chevron with physical spring physics.
 pub fn spring_chevron(
     id: impl Into<ElementId>,

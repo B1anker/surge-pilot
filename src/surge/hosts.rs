@@ -89,21 +89,33 @@ fn records(text: &str, remote: bool) -> Vec<Entry> {
         })
         .collect()
 }
-fn domain(name: &str) -> Res<String> {
+fn domain(name: &str, allow_wildcard_tld: bool) -> Res<String> {
     let s = name.trim().to_ascii_lowercase();
-    let bare = s.strip_prefix("*.").unwrap_or(&s);
-    if !bare.contains('.')
-        || bare.len() > 253
-        || bare.parse::<IpAddr>().is_ok()
-        || bare.split('.').any(|l| {
-            l.is_empty()
-                || l.len() > 63
-                || l.starts_with('-')
-                || l.ends_with('-')
-                || !l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
-    {
-        return Err("请输入完整域名，可用 *.example.com".into());
+    let (wildcard, bare) = match s.strip_prefix("*.") {
+        Some(rest) => (true, rest),
+        None => (false, s.as_str()),
+    };
+    let valid_labels = !bare.is_empty()
+        && bare.len() <= 253
+        && bare.parse::<IpAddr>().is_err()
+        && bare.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    let has_valid_structure = if wildcard && allow_wildcard_tld {
+        bare.contains('.') || (bare.len() >= 2 && bare.bytes().all(|c| c.is_ascii_alphabetic()))
+    } else {
+        bare.contains('.')
+    };
+    if !valid_labels || !has_valid_structure {
+        return Err(if allow_wildcard_tld {
+            "请输入完整域名，可用 *.example.com 或 *.cn".into()
+        } else {
+            "固定 IP 映射请输入完整域名，可用 *.example.com（不允许劫持整个顶级域）".into()
+        });
     }
     Ok(s)
 }
@@ -266,7 +278,7 @@ impl Hosts {
             let Edit::Set(name, _) = edit else {
                 return Err("请先选择本地规则".into());
             };
-            let name = domain(&name)?;
+            let name = domain(&name, target.starts_with("server:"))?;
             if name.ends_with(".ts.net")
                 || self
                     .entries
@@ -450,7 +462,7 @@ impl Hosts {
     }
 
     pub fn upsert_draft(&self, domain_raw: &str, target_raw: &str) -> Res<String> {
-        let clean = domain(domain_raw)?;
+        let clean = domain(domain_raw, target_raw.trim().starts_with("server:"))?;
         if clean.ends_with(".ts.net") {
             return Err("MagicDNS 域名受保护，不可覆盖".into());
         }
@@ -591,7 +603,7 @@ impl Hosts {
 }
 #[allow(dead_code)]
 pub fn lookup(raw: &str) -> Res<String> {
-    let q = domain(raw)?;
+    let q = domain(raw, false)?;
     if q.starts_with("*.") {
         return Err("请输入具体主机名，如 www.taobao.com".into());
     }
@@ -866,7 +878,7 @@ pub fn normalize_diag_domain(raw: &str) -> Res<String> {
         s = host.to_string();
     }
     s = s.trim_start_matches("*.").trim_end_matches('.').to_string();
-    domain(&s)
+    domain(&s, false)
 }
 
 pub fn match_host_entry<'a>(entries: &'a [Entry], query: &str) -> Option<&'a Entry> {
@@ -1506,6 +1518,11 @@ jianying.com = server:223.5.5.5
         assert!(inserted.contains("new.example.org = server:119.29.29.29"));
         let preview = h.preview_with_text(inserted).unwrap();
         assert!(preview.entries.iter().any(|e| e.name == "new.example.org"));
+
+        let tld = h.upsert_draft("*.cn", "server:223.5.5.5").unwrap();
+        assert!(tld.contains("*.cn = server:223.5.5.5"));
+        assert!(h.upsert_draft("cn", "server:223.5.5.5").is_err());
+        assert!(h.upsert_draft("*.1", "server:223.5.5.5").is_err());
     }
 
     #[test]

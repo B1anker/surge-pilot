@@ -1,7 +1,8 @@
-use super::style::{Palette, card, spinning_icon};
+use super::style::{Palette, card, progress_circle, spinning_icon};
 use super::*;
-use crate::surge::desktop::{self, UpdateInfo};
+use crate::surge::desktop::{self, DownloadProgress, DownloadStage, UpdateInfo};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 pub(super) struct AppUpdatePanel {
     pub open: bool,
@@ -10,6 +11,7 @@ pub(super) struct AppUpdatePanel {
     pub has_checked: bool,
     pub latest_tag: String,
     pub update_info: Option<UpdateInfo>,
+    pub download_progress: Option<Arc<Mutex<DownloadProgress>>>,
     pub staged_exe: Option<PathBuf>,
     pub staged_version: String,
     pub note: Option<String>,
@@ -25,6 +27,7 @@ impl AppUpdatePanel {
             has_checked: false,
             latest_tag: String::new(),
             update_info: None,
+            download_progress: None,
             staged_exe: None,
             staged_version: String::new(),
             note: None,
@@ -136,17 +139,47 @@ impl SurgePilotApp {
         self.app_update_panel.busy = true;
         self.app_update_panel.error = None;
         self.app_update_panel.note = None;
+        let progress = Arc::new(Mutex::new(DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: info.asset_size,
+            stage: DownloadStage::Downloading,
+        }));
+        self.app_update_panel.download_progress = Some(progress.clone());
         cx.notify();
 
         let bg = cx.background_executor().clone();
+        let bg_poll = bg.clone();
+        let progress_worker = progress.clone();
         let task = bg.spawn(async move {
             let root = crate::platform::support_dir().join("updates");
-            desktop::download_and_stage(&info, &root)
+            desktop::download_and_stage_with_progress(&info, &root, &progress_worker)
         });
+        cx.spawn(async move |this, cx| {
+            loop {
+                bg_poll.timer(Duration::from_millis(100)).await;
+                let keep_polling = this
+                    .update(cx, |app, cx| {
+                        if app.app_update_panel.busy
+                            && app.app_update_panel.download_progress.is_some()
+                        {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.app_update_panel.busy = false;
+                app.app_update_panel.download_progress = None;
                 match res {
                     Ok(exe) => {
                         let ver = app
@@ -423,16 +456,100 @@ impl SurgePilotApp {
                 )
             })
             .when(panel.staged_exe.is_none() && panel.update_info.is_some(), |el| {
-                el.child(
-                    h_flex().w_full().justify_end().child(btn(
-                        "app-update-download",
-                        if busy { "下载中…" } else { "下载更新" }.to_string(),
-                        true,
-                        !busy && cfg!(any(target_os = "windows", target_os = "macos")),
-                        busy,
-                        Self::download_staged_update,
-                    )),
-                )
+                if busy {
+                    let prog = panel
+                        .download_progress
+                        .as_ref()
+                        .and_then(|arc| arc.lock().ok().map(|g| g.clone()))
+                        .unwrap_or_default();
+                    let frac = prog.fraction();
+                    let pct = (frac * 100.0).round() as u32;
+                    let fmt_mb = |bytes: u64| format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+                    let (stage_label, size_label) = match prog.stage {
+                        DownloadStage::Downloading => {
+                            let sz = if prog.total_bytes > 0 {
+                                format!(
+                                    "{} / {}",
+                                    fmt_mb(prog.downloaded_bytes),
+                                    fmt_mb(prog.total_bytes)
+                                )
+                            } else if prog.downloaded_bytes > 0 {
+                                fmt_mb(prog.downloaded_bytes)
+                            } else {
+                                "正在连接下载服务器…".to_string()
+                            };
+                            ("正在下载更新…", sz)
+                        }
+                        DownloadStage::Verifying => ("正在校验更新包…", "SHA-256 完整性验证".to_string()),
+                        DownloadStage::Extracting => ("正在解压更新包…", "准备新版本应用".to_string()),
+                    };
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .pt_1()
+                            .items_center()
+                            .justify_end()
+                            .gap_2p5()
+                            .child(
+                                v_flex()
+                                    .items_end()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.fg)
+                                            .child(stage_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.fg_muted)
+                                            .child(size_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(34.))
+                                    .h(px(34.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(progress_circle(
+                                        px(34.),
+                                        px(3.),
+                                        frac,
+                                        p.border_strong,
+                                        p.accent,
+                                    ))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.accent)
+                                            .child(format!("{pct}%")),
+                                    ),
+                            ),
+                    )
+                } else {
+                    el.child(
+                        h_flex().w_full().justify_end().child(btn(
+                            "app-update-download",
+                            "下载更新".to_string(),
+                            true,
+                            cfg!(any(target_os = "windows", target_os = "macos")),
+                            false,
+                            Self::download_staged_update,
+                        )),
+                    )
+                }
             });
 
         let modal = card(p)

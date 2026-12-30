@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,36 @@ pub struct UpdateInfo {
     pub asset_url: String,
     pub asset_size: u64,
     pub sha256: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DownloadStage {
+    #[default]
+    Downloading,
+    Verifying,
+    Extracting,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub stage: DownloadStage,
+}
+
+impl DownloadProgress {
+    pub fn fraction(&self) -> f32 {
+        match self.stage {
+            DownloadStage::Verifying | DownloadStage::Extracting => 1.0,
+            DownloadStage::Downloading => {
+                if self.total_bytes == 0 {
+                    0.0
+                } else {
+                    (self.downloaded_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -560,8 +591,22 @@ pub fn extract_app_dmg(dmg_path: &Path, out_dir: &Path) -> Result<PathBuf, Strin
 /// size + SHA-256 (when GitHub supplies a digest), and stages the new app into
 /// `<staging_root>/stage-<version>/`.
 pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<PathBuf, String> {
+    let progress = Arc::new(Mutex::new(DownloadProgress::default()));
+    download_and_stage_with_progress(info, staging_root, &progress)
+}
+
+pub fn download_and_stage_with_progress(
+    info: &UpdateInfo,
+    staging_root: &Path,
+    progress: &Arc<Mutex<DownloadProgress>>,
+) -> Result<PathBuf, String> {
     if info.asset_url.is_empty() {
         return Err("更新资产缺少下载地址".to_string());
+    }
+    if let Ok(mut p) = progress.lock() {
+        p.downloaded_bytes = 0;
+        p.total_bytes = info.asset_size;
+        p.stage = DownloadStage::Downloading;
     }
     fs::create_dir_all(staging_root).map_err(|e| format!("创建更新缓存目录失败: {e}"))?;
     // Clean older staging directories so old installers don't accumulate.
@@ -587,7 +632,7 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
     };
     let pkg_path = stage_dir.join(pkg_name);
 
-    let out = quiet_command(platform::curl_bin())
+    let mut child = quiet_command(platform::curl_bin())
         .args([
             "-sS",
             "-L",
@@ -607,12 +652,31 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
         .arg(&pkg_path)
         .arg(&info.asset_url)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("调用 curl 下载更新包失败: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let status = loop {
+        if let Ok(meta) = fs::metadata(&pkg_path) {
+            if let Ok(mut p) = progress.lock() {
+                p.downloaded_bytes = meta.len();
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("等待下载进程失败: {e}")),
+        }
+    };
+    let mut stderr_buf = Vec::new();
+    if let Some(mut se) = child.stderr.take() {
+        let _ = se.read_to_end(&mut stderr_buf);
+    }
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         return Err(if err.is_empty() {
-            format!("下载更新包失败（exit {:?}）", out.status.code())
+            format!("下载更新包失败（exit {:?}）", status.code())
         } else {
             format!("下载更新包失败：{err}")
         });
@@ -620,6 +684,13 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
     let len = fs::metadata(&pkg_path)
         .map_err(|e| format!("读取下载的更新包失败: {e}"))?
         .len();
+    if let Ok(mut p) = progress.lock() {
+        p.downloaded_bytes = len;
+        if p.total_bytes == 0 {
+            p.total_bytes = len;
+        }
+        p.stage = DownloadStage::Verifying;
+    }
     if info.asset_size > 0 && len != info.asset_size {
         return Err(format!(
             "更新包大小不一致（期望 {} 字节，实际 {len} 字节），已丢弃",
@@ -633,6 +704,9 @@ pub fn download_and_stage(info: &UpdateInfo, staging_root: &Path) -> Result<Path
             let _ = fs::remove_dir_all(&stage_dir);
             return Err("更新包 SHA-256 校验不一致，已丢弃（不会安装）".to_string());
         }
+    }
+    if let Ok(mut p) = progress.lock() {
+        p.stage = DownloadStage::Extracting;
     }
     #[cfg(target_os = "macos")]
     {
