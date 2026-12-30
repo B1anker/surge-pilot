@@ -10,7 +10,7 @@ impl SurgePilotApp {
     ) -> impl IntoElement {
         let q = filter_raw.trim().to_lowercase();
         let apps: Vec<(usize, &InstalledApp)> = self
-            .installed_apps
+            .apps_cache.installed
             .iter()
             .enumerate()
             .filter(|(_, app)| {
@@ -110,14 +110,14 @@ impl SurgePilotApp {
                                     .hover(move |s| s.bg(p.violet.opacity(0.22)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if for_composer {
-                                            this.composer_value_input.update(cx, |inp, cx| {
+                                            this.routes.composer_value_input.update(cx, |inp, cx| {
                                                 inp.set_value(path_value.clone(), window, cx)
                                             });
                                         } else {
-                                            this.edit_value_input.update(cx, |inp, cx| {
+                                            this.routes.edit_value_input.update(cx, |inp, cx| {
                                                 inp.set_value(path_value.clone(), window, cx)
                                             });
-                                            this.inspector_app_picker_open = false;
+                                            this.routes.inspector_app_picker_open = false;
                                         }
                                         cx.notify();
                                     }))
@@ -138,14 +138,14 @@ impl SurgePilotApp {
                                     .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if for_composer {
-                                            this.composer_value_input.update(cx, |inp, cx| {
+                                            this.routes.composer_value_input.update(cx, |inp, cx| {
                                                 inp.set_value(exe_value.clone(), window, cx)
                                             });
                                         } else {
-                                            this.edit_value_input.update(cx, |inp, cx| {
+                                            this.routes.edit_value_input.update(cx, |inp, cx| {
                                                 inp.set_value(exe_value.clone(), window, cx)
                                             });
-                                            this.inspector_app_picker_open = false;
+                                            this.routes.inspector_app_picker_open = false;
                                         }
                                         cx.notify();
                                     }))
@@ -178,10 +178,10 @@ impl SurgePilotApp {
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.fg_secondary)
-                            .child(if self.apps_scanning {
+                            .child(if self.apps_cache.scanning {
                                 "正在扫描本机 App…".to_string()
                             } else {
-                                format!("本机 App ({})", self.installed_apps.len())
+                                format!("本机 App ({})", self.apps_cache.installed.len())
                             }),
                     )
                     .child(
@@ -196,7 +196,7 @@ impl SurgePilotApp {
             )
             .when(rows.is_empty(), |el| {
                 el.child(div().p_3().text_size(px(11.)).text_color(p.fg_muted).child(
-                    if self.apps_scanning {
+                    if self.apps_cache.scanning {
                         if cfg!(target_os = "macos") {
                             "正在读取 /Applications…"
                         } else {

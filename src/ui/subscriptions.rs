@@ -539,9 +539,9 @@ impl SurgePilotApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.filter_group_id = Some(policy.clone());
-        self.kind_filter = RuleKindFilter::All;
-        self.search_input
+        self.routes.filter_group_id = Some(policy.clone());
+        self.routes.kind_filter = RuleKindFilter::All;
+        self.routes.search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.switch_view(ActiveView::Routes, cx);
         self.set_status(
@@ -552,8 +552,8 @@ impl SurgePilotApp {
     }
 
     fn jump_to_policy_group(&mut self, group_id: String, cx: &mut Context<Self>) {
-        self.expanded_group_nodes = Some(group_id.clone());
-        self.group_expand_seq = self.group_expand_seq.wrapping_add(1);
+        self.groups.expanded_nodes = Some(group_id.clone());
+        self.groups.expand_seq = self.groups.expand_seq.wrapping_add(1);
         self.switch_view(ActiveView::Groups, cx);
         self.set_status(format!("已定位并展开策略组「{group_id}」"), false, cx);
     }
@@ -565,7 +565,7 @@ impl SurgePilotApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.diag_input
+        self.diag.input
             .update(cx, |inp, cx| inp.set_value(domain.clone(), window, cx));
         self.switch_view(ActiveView::Diagnostics, cx);
         self.run_diagnostics_for(&domain, cx);

@@ -2,7 +2,7 @@ use super::*;
 
 impl SurgePilotApp {
     pub(super) fn render_inspector(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let content: AnyElement = match self.inspector_mode {
+        let content: AnyElement = match self.routes.inspector_mode {
             Some(InspectorMode::CreateRule) => {
                 self.render_inspector_create(p, cx).into_any_element()
             }
@@ -27,7 +27,7 @@ impl SurgePilotApp {
             .border_color(p.border)
             .overflow_hidden()
             .child(animated_inspector_content(
-                SharedString::from(format!("insp-content-{}", self.inspector_seq)),
+                SharedString::from(format!("insp-content-{}", self.routes.inspector_seq)),
                 v_flex().flex_1().min_h_0().w_full().child(content),
             ))
     }
@@ -80,22 +80,22 @@ impl SurgePilotApp {
     ) -> impl IntoElement {
         let rid = rule.id;
         let mono = cx.theme().mono_font_family.clone();
-        let rcol = p.rule_type_color(self.edit_type);
-        let is_staged_dirty = self.cached_dirty_ids.contains(&rid);
+        let rcol = p.rule_type_color(self.routes.edit_type);
+        let is_staged_dirty = self.routes.cached_dirty_ids.contains(&rid);
 
-        let cur_val = self.edit_value_input.read(cx).value().to_string();
-        let cur_note = self.edit_note_input.read(cx).value().to_string();
+        let cur_val = self.routes.edit_value_input.read(cx).value().to_string();
+        let cur_note = self.routes.edit_note_input.read(cx).value().to_string();
         let preview_line =
-            format_rule_preview(self.edit_type, &cur_val, &self.edit_group, &self.edit_flags);
+            format_rule_preview(self.routes.edit_type, &cur_val, &self.routes.edit_group, &self.routes.edit_flags);
 
-        let form_dirty = self.edit_type != rule.rule_type
+        let form_dirty = self.routes.edit_type != rule.rule_type
             || cur_val.trim() != rule.value.trim()
-            || self.edit_group != rule.group
-            || self.edit_flags != rule.extra_flags
+            || self.routes.edit_group != rule.group
+            || self.routes.edit_flags != rule.extra_flags
             || cur_note.trim() != rule.note.trim();
 
         let make_edit_type_btn = |rt: RuleType| {
-            let active = self.edit_type == rt;
+            let active = self.routes.edit_type == rt;
             let tc = p.rule_type_color(rt);
             h_flex()
                 .id(SharedString::from(format!(
@@ -126,17 +126,17 @@ impl SurgePilotApp {
                 })
                 .hover(move |s| s.border_color(tc.opacity(0.6)).text_color(p.fg))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit_type = rt;
+                    this.routes.edit_type = rt;
                     if rt.is_app() {
-                        this.edit_flags =
-                            set_rule_flag(&this.edit_flags, "extended-matching", false);
+                        this.routes.edit_flags =
+                            set_rule_flag(&this.routes.edit_flags, "extended-matching", false);
                         this.ensure_apps_scanned(cx);
                     } else {
-                        this.edit_flags =
-                            set_rule_flag(&this.edit_flags, "include-children", false);
-                        this.inspector_app_picker_open = false;
+                        this.routes.edit_flags =
+                            set_rule_flag(&this.routes.edit_flags, "include-children", false);
+                        this.routes.inspector_app_picker_open = false;
                     }
-                    this.edit_error = None;
+                    this.routes.edit_error = None;
                     cx.notify();
                 }))
                 .child(
@@ -170,28 +170,28 @@ impl SurgePilotApp {
             .iter()
             .map(|g| (g.id.clone(), g.label.clone(), g.selected_node.clone()))
             .collect();
-        if !self.edit_group.is_empty()
+        if !self.routes.edit_group.is_empty()
             && !group_options
                 .iter()
-                .any(|(id, _, _)| id == &self.edit_group)
+                .any(|(id, _, _)| id == &self.routes.edit_group)
         {
             group_options.push((
-                self.edit_group.clone(),
-                self.workspace.group_label(&self.edit_group),
+                self.routes.edit_group.clone(),
+                self.workspace.group_label(&self.routes.edit_group),
                 String::new(),
             ));
         }
 
         let selected_node_hint = group_options
             .iter()
-            .find(|(id, _, _)| id == &self.edit_group)
+            .find(|(id, _, _)| id == &self.routes.edit_group)
             .map(|(_, _, node)| node.clone())
             .unwrap_or_default();
 
         let group_buttons: Vec<_> = group_options
             .into_iter()
             .map(|(gid, label, _)| {
-                let active = self.edit_group == gid;
+                let active = self.routes.edit_group == gid;
                 let gid_click = gid.clone();
                 let col = p.group_color(&gid);
                 h_flex()
@@ -220,8 +220,8 @@ impl SurgePilotApp {
                             })
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.edit_group = gid_click.clone();
-                        this.edit_error = None;
+                        this.routes.edit_group = gid_click.clone();
+                        this.routes.edit_error = None;
                         cx.notify();
                     }))
                     .when(!active, |el| el.child(color_dot(col, px(5.5))))
@@ -229,32 +229,32 @@ impl SurgePilotApp {
             })
             .collect();
 
-        let flag_name = if self.edit_type.is_app() {
+        let flag_name = if self.routes.edit_type.is_app() {
             "include-children"
         } else {
             "extended-matching"
         };
-        let flag_active = rule_has_flag(&self.edit_flags, flag_name);
-        let flag_desc = if self.edit_type.is_app() {
+        let flag_active = rule_has_flag(&self.routes.edit_flags, flag_name);
+        let flag_desc = if self.routes.edit_type.is_app() {
             "同时匹配 App 拉起的 Helper 与子进程"
         } else {
             "同时按 TLS SNI / HTTP Host 兜底匹配"
         };
 
         let clean_for_test = normalize_input(&cur_val, RuleType::DomainSuffix);
-        let test_explain = (!self.edit_type.is_app() && !clean_for_test.is_empty()).then(|| {
-            self.diag_history
+        let test_explain = (!self.routes.edit_type.is_app() && !clean_for_test.is_empty()).then(|| {
+            self.diag.history
                 .iter()
                 .find(|d| d.query.eq_ignore_ascii_case(&clean_for_test))
                 .cloned()
         });
-        let test_loading = !self.edit_type.is_app()
+        let test_loading = !self.routes.edit_type.is_app()
             && self
-                .diag_loading_query
+                .diag.loading_query
                 .as_deref()
                 .is_some_and(|q| q.eq_ignore_ascii_case(&clean_for_test));
 
-        let app_picker = if self.edit_type.is_app() && self.inspector_app_picker_open {
+        let app_picker = if self.routes.edit_type.is_app() && self.routes.inspector_app_picker_open {
             Some(
                 self.render_compact_app_picker(&cur_val, false, p, cx)
                     .into_any_element(),
@@ -263,7 +263,7 @@ impl SurgePilotApp {
             None
         };
 
-        let header_app_icon = if self.edit_type.is_app() {
+        let header_app_icon = if self.routes.edit_type.is_app() {
             self.resolve_app_icon(&cur_val)
                 .or_else(|| self.resolve_app_icon(&rule.value))
         } else {
@@ -318,7 +318,7 @@ impl SurgePilotApp {
                                     .justify_center()
                                     .flex_shrink_0()
                                     .child(
-                                        Icon::new(rule_type_icon(self.edit_type))
+                                        Icon::new(rule_type_icon(self.routes.edit_type))
                                             .size(px(15.))
                                             .text_color(rcol),
                                     )
@@ -448,9 +448,9 @@ impl SurgePilotApp {
                             // Compact Activity & Hit Telemetry Card (Visible above fold)
                             .child({
                                 let rule_hits =
-                                    self.cached_rule_hits.get(&rid).copied().unwrap_or(0);
-                                let total_personal_hits = self.cached_total_personal_hits;
-                                let max_personal_hits = self.cached_max_personal_hits;
+                                    self.routes.cached_rule_hits.get(&rid).copied().unwrap_or(0);
+                                let total_personal_hits = self.routes.cached_total_personal_hits;
+                                let max_personal_hits = self.routes.cached_max_personal_hits;
                                 let bar_frac = if rule_hits > 0 {
                                     (rule_hits as f32 / max_personal_hits as f32).clamp(0.06, 1.0)
                                 } else {
@@ -554,13 +554,13 @@ impl SurgePilotApp {
                                                     .text_size(px(11.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.fg_secondary)
-                                                    .child(if self.edit_type.is_app() {
+                                                    .child(if self.routes.edit_type.is_app() {
                                                         "App 路径或进程名"
                                                     } else {
                                                         "匹配目标"
                                                     }),
                                             )
-                                            .when(self.edit_type.is_app(), |el| {
+                                            .when(self.routes.edit_type.is_app(), |el| {
                                                 el.child(
                                                     div()
                                                         .id("insp-pick-app-toggle")
@@ -571,14 +571,14 @@ impl SurgePilotApp {
                                                         .cursor_pointer()
                                                         .hover(move |s| s.opacity(0.8))
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.inspector_app_picker_open =
-                                                                !this.inspector_app_picker_open;
-                                                            if this.inspector_app_picker_open {
+                                                            this.routes.inspector_app_picker_open =
+                                                                !this.routes.inspector_app_picker_open;
+                                                            if this.routes.inspector_app_picker_open {
                                                                 this.ensure_apps_scanned(cx);
                                                             }
                                                             cx.notify();
                                                         }))
-                                                        .child(if self.inspector_app_picker_open {
+                                                        .child(if self.routes.inspector_app_picker_open {
                                                             "收起本机 App"
                                                         } else {
                                                             "选择本机 App"
@@ -598,7 +598,7 @@ impl SurgePilotApp {
                                             .bg(p.surface_subtle)
                                             .child(
                                                 div().flex_1().child(
-                                                    Input::new(&self.edit_value_input)
+                                                    Input::new(&self.routes.edit_value_input)
                                                         .appearance(false),
                                                 ),
                                             ),
@@ -680,9 +680,9 @@ impl SurgePilotApp {
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 let next =
-                                                    !rule_has_flag(&this.edit_flags, flag_name);
-                                                this.edit_flags = set_rule_flag(
-                                                    &this.edit_flags,
+                                                    !rule_has_flag(&this.routes.edit_flags, flag_name);
+                                                this.routes.edit_flags = set_rule_flag(
+                                                    &this.routes.edit_flags,
                                                     flag_name,
                                                     next,
                                                 );
@@ -713,7 +713,7 @@ impl SurgePilotApp {
                                             .border_color(p.border_strong)
                                             .bg(p.surface_subtle)
                                             .child(div().flex_1().child(
-                                                Input::new(&self.edit_note_input).appearance(false),
+                                                Input::new(&self.routes.edit_note_input).appearance(false),
                                             )),
                                     ),
                             )
@@ -827,7 +827,7 @@ impl SurgePilotApp {
                                         ),
                                 )
                             })
-                            .when_some(self.edit_error.clone(), |el, err| {
+                            .when_some(self.routes.edit_error.clone(), |el, err| {
                                 el.child(
                                     h_flex()
                                         .px_2p5()
@@ -909,7 +909,7 @@ impl SurgePilotApp {
                                     .items_center()
                                     .gap_1p5()
                                     .when(
-                                        !self.edit_type.is_app()
+                                        !self.routes.edit_type.is_app()
                                             && !test_domain.is_empty()
                                             && self.surge_cli_ready,
                                         |el| {
@@ -984,18 +984,18 @@ impl SurgePilotApp {
 
     fn render_inspector_create(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
-        let val_text = self.composer_value_input.read(cx).value().to_string();
-        let clean_val = normalize_input(&val_text, self.composer_type);
+        let val_text = self.routes.composer_value_input.read(cx).value().to_string();
+        let clean_val = normalize_input(&val_text, self.routes.composer_type);
         let preview_line = format_rule_preview(
-            self.composer_type,
+            self.routes.composer_type,
             &val_text,
-            &self.composer_group,
-            &self.composer_flags,
+            &self.routes.composer_group,
+            &self.routes.composer_flags,
         );
-        let can_submit = !clean_val.is_empty() && !self.composer_group.is_empty() && !self.busy;
+        let can_submit = !clean_val.is_empty() && !self.routes.composer_group.is_empty() && !self.busy;
 
         let make_comp_type_btn = |rt: RuleType| {
-            let active = self.composer_type == rt;
+            let active = self.routes.composer_type == rt;
             let tc = p.rule_type_color(rt);
             h_flex()
                 .id(SharedString::from(format!(
@@ -1058,7 +1058,7 @@ impl SurgePilotApp {
             .groups
             .iter()
             .map(|g| {
-                let active = self.composer_group == g.id;
+                let active = self.routes.composer_group == g.id;
                 let gid = g.id.clone();
                 let col = p.group_color(&g.id);
                 h_flex()
@@ -1087,8 +1087,8 @@ impl SurgePilotApp {
                             })
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.composer_group = gid.clone();
-                        this.composer_error = None;
+                        this.routes.composer_group = gid.clone();
+                        this.routes.composer_error = None;
                         cx.notify();
                     }))
                     .when(!active, |el| el.child(color_dot(col, px(5.5))))
@@ -1096,19 +1096,19 @@ impl SurgePilotApp {
             })
             .collect();
 
-        let flag_name = if self.composer_type.is_app() {
+        let flag_name = if self.routes.composer_type.is_app() {
             "include-children"
         } else {
             "extended-matching"
         };
-        let flag_active = rule_has_flag(&self.composer_flags, flag_name);
-        let flag_desc = if self.composer_type.is_app() {
+        let flag_active = rule_has_flag(&self.routes.composer_flags, flag_name);
+        let flag_desc = if self.routes.composer_type.is_app() {
             "同时匹配 App 拉起的 Helper 与子进程"
         } else {
             "同时按 TLS SNI / HTTP Host 兜底匹配"
         };
 
-        let app_picker = if self.composer_type.is_app() {
+        let app_picker = if self.routes.composer_type.is_app() {
             Some(
                 self.render_compact_app_picker(&val_text, true, p, cx)
                     .into_any_element(),
@@ -1182,7 +1182,7 @@ impl SurgePilotApp {
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.composer_error = None;
+                                this.routes.composer_error = None;
                                 this.set_inspector_open(false, cx);
                             }))
                             .child(Icon::new(IconName::Close).size(px(13.))),
@@ -1239,7 +1239,7 @@ impl SurgePilotApp {
                                             .bg(p.surface_subtle)
                                             .child(
                                                 div().flex_1().child(
-                                                    Input::new(&self.composer_value_input)
+                                                    Input::new(&self.routes.composer_value_input)
                                                         .appearance(false),
                                                 ),
                                             ),
@@ -1300,9 +1300,9 @@ impl SurgePilotApp {
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 let next =
-                                                    !rule_has_flag(&this.composer_flags, flag_name);
-                                                this.composer_flags = set_rule_flag(
-                                                    &this.composer_flags,
+                                                    !rule_has_flag(&this.routes.composer_flags, flag_name);
+                                                this.routes.composer_flags = set_rule_flag(
+                                                    &this.routes.composer_flags,
                                                     flag_name,
                                                     next,
                                                 );
@@ -1333,7 +1333,7 @@ impl SurgePilotApp {
                                             .bg(p.surface_subtle)
                                             .child(
                                                 div().flex_1().child(
-                                                    Input::new(&self.composer_note_input)
+                                                    Input::new(&self.routes.composer_note_input)
                                                         .appearance(false),
                                                 ),
                                             ),
@@ -1365,7 +1365,7 @@ impl SurgePilotApp {
                                             .child(preview_line),
                                     ),
                             )
-                            .when_some(self.composer_error.clone(), |el, err| {
+                            .when_some(self.routes.composer_error.clone(), |el, err| {
                                 el.child(
                                     h_flex()
                                         .px_2p5()
@@ -1416,7 +1416,7 @@ impl SurgePilotApp {
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.composer_error = None;
+                                this.routes.composer_error = None;
                                 this.set_inspector_open(false, cx);
                             }))
                             .child("取消"),

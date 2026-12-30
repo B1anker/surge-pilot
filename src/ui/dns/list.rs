@@ -802,7 +802,7 @@ impl SurgePilotApp {
         };
 
         let all_keys_for_toggle = all_group_keys.clone();
-        let median_pill = self.dns_latency.as_ref().map(|r| r.median_ms);
+        let median_pill = self.traffic.dns_latency.as_ref().map(|r| r.median_ms);
 
         v_flex()
             .relative()
@@ -1029,7 +1029,7 @@ impl SurgePilotApp {
                     )
                     // 2. On-Demand Collapsible DNS Latency Trend Chart (AreaChart)
                     .when(d.show_latency_chart, |el| {
-                        el.when_some(self.dns_latency.as_ref(), |el, report| {
+                        el.when_some(self.traffic.dns_latency.as_ref(), |el, report| {
                             let points: Vec<DnsLatencyPoint> = report
                                 .samples_ms
                                 .iter()
@@ -1178,7 +1178,7 @@ impl SurgePilotApp {
                                                     .tooltip_value(|pt, _, _| {
                                                         SharedString::from(format!("{} ms", pt.ms))
                                                     })
-                                                    .appear_key(self.telemetry_seq),
+                                                    .appear_key(self.traffic.telemetry_seq),
                                             ),
                                     ),
                             ))

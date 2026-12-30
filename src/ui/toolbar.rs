@@ -8,7 +8,7 @@ impl SurgePilotApp {
         } else {
             self.workspace.history.len()
         };
-        let raw_query = self.search_input.read(cx).value().trim().to_string();
+        let raw_query = self.routes.search_input.read(cx).value().trim().to_string();
         let dns_query = self.dns.query.read(cx).value().trim().to_string();
         let subs_query = self.subs.query.read(cx).value().trim().to_string();
         let backups_query = self.backups_panel.query.read(cx).value().trim().to_string();
@@ -52,7 +52,7 @@ impl SurgePilotApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.search_input).appearance(false)),
+                        .child(Input::new(&self.routes.search_input).appearance(false)),
                 )
                 .when(!raw_query.is_empty(), |el| {
                     el.child(
@@ -70,9 +70,9 @@ impl SurgePilotApp {
                             .text_color(p.fg_muted)
                             .hover(move |s| s.text_color(p.fg).bg(p.border_strong))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.diag_loading_query = None;
-                                this.new_rule_type = RuleType::DomainSuffix;
-                                this.search_input
+                                this.diag.loading_query = None;
+                                this.routes.new_rule_type = RuleType::DomainSuffix;
+                                this.routes.search_input
                                     .update(cx, |inp, cx| inp.set_value("", window, cx));
                                 cx.notify();
                             }))
@@ -261,7 +261,7 @@ impl SurgePilotApp {
                 .hover(move |s| s.border_color(p.border_strong).bg(p.surface_hover))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.switch_view(ActiveView::Routes, cx);
-                    let handle = this.search_input.read(cx).focus_handle(cx);
+                    let handle = this.routes.search_input.read(cx).focus_handle(cx);
                     window.focus(&handle, cx);
                 }))
                 .child(
@@ -285,7 +285,7 @@ impl SurgePilotApp {
         };
 
         let is_creating =
-            self.inspector_open && self.inspector_mode == Some(InspectorMode::CreateRule);
+            self.routes.inspector_open && self.routes.inspector_mode == Some(InspectorMode::CreateRule);
 
         h_flex()
             .w_full()
@@ -347,12 +347,12 @@ impl SurgePilotApp {
                                 .px_2p5()
                                 .rounded_lg()
                                 .border_1()
-                                .border_color(if self.bundles_open {
+                                .border_color(if self.routes.bundles_open {
                                     p.accent
                                 } else {
                                     p.border_strong
                                 })
-                                .bg(if self.bundles_open {
+                                .bg(if self.routes.bundles_open {
                                     p.accent_soft
                                 } else {
                                     p.surface
@@ -361,7 +361,7 @@ impl SurgePilotApp {
                                 .gap_1()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if self.bundles_open {
+                                .text_color(if self.routes.bundles_open {
                                     p.accent
                                 } else {
                                     p.fg_secondary
@@ -373,14 +373,14 @@ impl SurgePilotApp {
                                         .border_color(p.border_strong)
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.bundles_open = !this.bundles_open;
-                                    if !this.bundles_open {
-                                        this.selected_bundle_id = None;
+                                    this.routes.bundles_open = !this.routes.bundles_open;
+                                    if !this.routes.bundles_open {
+                                        this.routes.selected_bundle_id = None;
                                     }
                                     cx.notify();
                                 }))
                                 .child(Icon::new(IconName::Star).size(px(12.)).text_color(
-                                    if self.bundles_open {
+                                    if self.routes.bundles_open {
                                         p.accent
                                     } else {
                                         p.fg_muted
@@ -413,8 +413,8 @@ impl SurgePilotApp {
                                         .text_color(p.accent)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.inspector_open
-                                        && this.inspector_mode == Some(InspectorMode::CreateRule)
+                                    if this.routes.inspector_open
+                                        && this.routes.inspector_mode == Some(InspectorMode::CreateRule)
                                     {
                                         this.set_inspector_open(false, cx);
                                     } else {
@@ -450,17 +450,17 @@ impl SurgePilotApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_live_traffic(cx);
                                 }))
-                                .when(self.traffic_loading, |el| {
+                                .when(self.traffic.loading, |el| {
                                     el.child(spinning_icon("tb-lt-spin", px(12.), p.accent))
                                 })
-                                .when(!self.traffic_loading, |el| {
+                                .when(!self.traffic.loading, |el| {
                                     el.child(
                                         Icon::new(IconName::RefreshCw)
                                             .size(px(12.))
                                             .text_color(p.accent),
                                     )
                                 })
-                                .child(if self.traffic_loading {
+                                .child(if self.traffic.loading {
                                     "拉取中…"
                                 } else {
                                     "刷新请求"
@@ -868,7 +868,7 @@ impl SurgePilotApp {
                             let is_open = if self.active_view == ActiveView::Dns {
                                 self.dns.drawer_open
                             } else {
-                                self.inspector_open
+                                self.routes.inspector_open
                             };
                             el.child(
                                 div()

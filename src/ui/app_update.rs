@@ -1,4 +1,5 @@
-use super::style::{Palette, card, progress_circle, spinning_icon};
+use super::components::{modal_backdrop, modal_card, notice_banner, status_pill};
+use super::style::{Palette, progress_circle, spinning_icon};
 use super::{APP_VERSION, SurgePilotApp};
 use crate::core::AppServices;
 use crate::surge::desktop::{self, DownloadProgress, DownloadStage, UpdateInfo};
@@ -312,19 +313,6 @@ impl Render for AppUpdateModal {
         let busy = self.busy;
         let checking = self.checking;
 
-        let pill = |bg: Hsla, fg: Hsla, text: String| {
-            div()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(bg)
-                .text_size(px(10.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
-                .flex_shrink_0()
-                .child(text)
-        };
-
         let btn = |id: &'static str,
                    label: String,
                    primary: bool,
@@ -395,11 +383,11 @@ impl Render for AppUpdateModal {
         };
 
         let version_badge = if checking {
-            pill(p.accent_soft, p.accent, "检查中…".to_string())
+            status_pill(p.accent_soft, p.accent, "检查中…")
         } else if self.staged_exe.is_some() {
-            pill(p.success.opacity(0.12), p.success, "更新已就绪".to_string())
+            status_pill(p.success.opacity(0.12), p.success, "更新已就绪")
         } else if self.update_info.is_some() {
-            pill(
+            status_pill(
                 p.accent_soft,
                 p.accent,
                 format!(
@@ -411,9 +399,9 @@ impl Render for AppUpdateModal {
                 ),
             )
         } else if self.has_checked {
-            pill(p.success.opacity(0.12), p.success, "已是最新".to_string())
+            status_pill(p.success.opacity(0.12), p.success, "已是最新")
         } else {
-            pill(p.surface_subtle, p.fg_muted, "未检查".to_string())
+            status_pill(p.surface_subtle, p.fg_muted, "未检查")
         };
 
         let card2 = v_flex()
@@ -583,21 +571,8 @@ impl Render for AppUpdateModal {
                 }
             });
 
-        let modal = card(p)
-            .w(px(580.))
-            .max_w_full()
-            .p_4()
-            .flex()
-            .flex_col()
+        let modal = modal_card(px(580.), p)
             .gap_2p5()
-            .shadow(vec![BoxShadow {
-                color: p.shadow_strong,
-                offset: point(px(0.), px(12.)),
-                blur_radius: px(32.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
                     .w_full()
@@ -624,37 +599,10 @@ impl Render for AppUpdateModal {
             )
             .child(card2)
             .when_some(self.note.clone(), |el, note| {
-                el.child(
-                    div()
-                        .id("app-update-note")
-                        .test_support()
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_lg()
-                        .bg(p.success.opacity(0.1))
-                        .text_xs()
-                        .text_color(p.success)
-                        .child(note),
-                )
+                el.child(notice_banner("app-update-note", note, false, p))
             })
             .when_some(self.error.clone(), |el, err| {
-                el.child(
-                    div()
-                        .id("app-update-error")
-                        .test_support()
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_lg()
-                        .bg(p.danger.opacity(0.11))
-                        .border_1()
-                        .border_color(p.danger.opacity(0.32))
-                        .text_xs()
-                        .text_color(p.danger)
-                        .whitespace_normal()
-                        .child(err),
-                )
+                el.child(notice_banner("app-update-error", err, true, p))
             })
             .child(
                 h_flex().w_full().justify_end().child(btn(
@@ -667,16 +615,7 @@ impl Render for AppUpdateModal {
                 )),
             );
 
-        div()
-            .id("app-update-modal-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
+        modal_backdrop("app-update-modal-backdrop", p)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close_modal(cx)),
@@ -691,7 +630,7 @@ impl SurgePilotApp {
         self.import_panel.open = false;
         self.export_panel.open = false;
         self.mihomo_core_panel.open = false;
-        self.group_source_modal = None;
+        self.groups.source_modal = None;
         self.app_update_modal.update(cx, |m, cx| m.open_modal(cx));
         cx.notify();
     }

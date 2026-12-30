@@ -3,12 +3,12 @@ use super::*;
 
 impl SurgePilotApp {
     pub(super) fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inspector_open {
+        if self.routes.inspector_open {
             self.set_inspector_open(false, cx);
         } else {
             self.set_inspector_open(true, cx);
-            self.inspector_seq = self.inspector_seq.wrapping_add(1);
-            if self.inspector_mode.is_none() {
+            self.routes.inspector_seq = self.routes.inspector_seq.wrapping_add(1);
+            if self.routes.inspector_mode.is_none() {
                 if let Some(first) = self.workspace.rules.first().cloned() {
                     self.select_rule_for_inspector(first.id, window, cx);
                     return;
@@ -193,7 +193,7 @@ impl SurgePilotApp {
         let is_draft_only = self.workspace.is_draft_mode;
 
         let on_changes_view = self.active_view == ActiveView::ChangesAndBackups;
-        let right_inset = if self.active_view == ActiveView::Routes && self.inspector_open {
+        let right_inset = if self.active_view == ActiveView::Routes && self.routes.inspector_open {
             px(332.)
         } else {
             px(0.)

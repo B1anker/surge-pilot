@@ -29,10 +29,10 @@ impl SurgePilotApp {
                         "实时流量",
                         IconName::Globe,
                         "⌘2",
-                        if self.live_traffic.is_empty() {
+                        if self.traffic.live.is_empty() {
                             None
                         } else {
-                            Some(self.live_traffic.len().to_string())
+                            Some(self.traffic.live.len().to_string())
                         },
                         false,
                     ),
@@ -590,7 +590,7 @@ impl SurgePilotApp {
                                 .justify_between()
                                 .items_center()
                                 .child(div().text_size(px(11.)).text_color(p.fg_muted).child(
-                                    if let Some(ref ts) = self.traffic_summary {
+                                    if let Some(ref ts) = self.traffic.summary {
                                         format!(
                                             "↓ {} · ↑ {}",
                                             format_rate(ts.down_rate_bps),
@@ -609,14 +609,14 @@ impl SurgePilotApp {
                                         .child(format!("{active_rule_count}/{total_rule_count}")),
                                 ),
                         )
-                        .when_some(self.hourly_traffic.as_ref(), |el, ht| {
+                        .when_some(self.traffic.hourly.as_ref(), |el, ht| {
                             let total = ht.total_today_bytes();
                             let proxied = ht.total_proxied_bytes();
                             let direct = ht.total_direct_bytes();
                             let sum = proxied.saturating_add(direct).max(1);
                             let proxy_frac = (proxied as f32 / sum as f32).clamp(0.06, 0.94);
                             let dns_hint = self
-                                .dns_latency
+                                .traffic.dns_latency
                                 .as_ref()
                                 .map(|d| format!("DNS {}ms", d.median_ms))
                                 .unwrap_or_default();

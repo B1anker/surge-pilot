@@ -65,11 +65,11 @@ impl SurgePilotApp {
         let p = Palette::for_mode(self.is_dark);
         let mono = cx.theme().mono_font_family.clone();
 
-        let raw_query = self.search_input.read(cx).value().trim().to_string();
-        let clean_query = normalize_input(&raw_query, self.new_rule_type);
+        let raw_query = self.routes.search_input.read(cx).value().trim().to_string();
+        let clean_query = normalize_input(&raw_query, self.routes.new_rule_type);
         let current_override = self
             .workspace
-            .find_active_override(&clean_query, self.new_rule_type)
+            .find_active_override(&clean_query, self.routes.new_rule_type)
             .cloned();
 
         // Count rules per category for underline tab bar (Design 2)
@@ -120,7 +120,7 @@ impl SurgePilotApp {
         let category_tabs: Vec<_> = tab_specs
             .into_iter()
             .map(|(kf, id_str, label, cnt)| {
-                let active = self.kind_filter == kf;
+                let active = self.routes.kind_filter == kf;
                 h_flex()
                     .id(id_str)
                     .test_support()
@@ -139,7 +139,7 @@ impl SurgePilotApp {
                     .text_color(if active { p.fg } else { p.fg_muted })
                     .hover(move |s| s.text_color(p.fg))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.kind_filter = kf;
+                        this.routes.kind_filter = kf;
                         cx.notify();
                     }))
                     .child(label)
@@ -193,7 +193,7 @@ impl SurgePilotApp {
             })
             .filter(|(g, cnt)| {
                 *cnt > 0
-                    || self.filter_group_id.as_deref() == Some(g.id.as_str())
+                    || self.routes.filter_group_id.as_deref() == Some(g.id.as_str())
                     || g.id == "DIRECT"
                     || g.id == "REJECT"
             })
@@ -201,7 +201,7 @@ impl SurgePilotApp {
         group_counts.sort_by(|a, b| b.1.cmp(&a.1));
 
         let mut group_filter_pills: Vec<AnyElement> = Vec::new();
-        let all_grp = self.filter_group_id.is_none();
+        let all_grp = self.routes.filter_group_id.is_none();
         group_filter_pills.push(
             div()
                 .id("rf-all")
@@ -225,7 +225,7 @@ impl SurgePilotApp {
                         .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.filter_group_id = None;
+                    this.routes.filter_group_id = None;
                     cx.notify();
                 }))
                 .child("全部策略")
@@ -233,7 +233,7 @@ impl SurgePilotApp {
         );
 
         for (idx, (g, cnt)) in group_counts.iter().enumerate() {
-            let sel = self.filter_group_id.as_deref() == Some(g.id.as_str());
+            let sel = self.routes.filter_group_id.as_deref() == Some(g.id.as_str());
             let gid = g.id.clone();
             let gcol = p.group_color(&g.id);
             group_filter_pills.push(
@@ -265,8 +265,8 @@ impl SurgePilotApp {
                             })
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter_group_id =
-                            if this.filter_group_id.as_deref() == Some(gid.as_str()) {
+                        this.routes.filter_group_id =
+                            if this.routes.filter_group_id.as_deref() == Some(gid.as_str()) {
                                 None
                             } else {
                                 Some(gid.clone())
@@ -279,7 +279,7 @@ impl SurgePilotApp {
             );
         }
 
-        let total_personal_hits = self.cached_total_personal_hits;
+        let total_personal_hits = self.routes.cached_total_personal_hits;
         let active_rules_total = self.workspace.rules.iter().filter(|r| r.enabled).count();
 
         let dist_segments: Vec<AnyElement> = if total_cnt > 0 {
@@ -292,7 +292,7 @@ impl SurgePilotApp {
                     let gcol = p.group_color(&g.id);
                     let gid = g.id.clone();
                     let dimmed = self
-                        .filter_group_id
+                        .routes.filter_group_id
                         .as_deref()
                         .is_some_and(|sel| sel != g.id.as_str());
                     div()
@@ -307,8 +307,8 @@ impl SurgePilotApp {
                         .cursor_pointer()
                         .hover(move |s| s.bg(gcol))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.filter_group_id =
-                                if this.filter_group_id.as_deref() == Some(gid.as_str()) {
+                            this.routes.filter_group_id =
+                                if this.routes.filter_group_id.as_deref() == Some(gid.as_str()) {
                                     None
                                 } else {
                                     Some(gid.clone())
@@ -333,15 +333,15 @@ impl SurgePilotApp {
             .rules
             .iter()
             .filter(|r| {
-                if self.only_enabled_filter && !r.enabled {
+                if self.routes.only_enabled_filter && !r.enabled {
                     return false;
                 }
-                if let Some(ref gid) = self.filter_group_id {
+                if let Some(ref gid) = self.routes.filter_group_id {
                     if r.group != *gid {
                         return false;
                     }
                 }
-                match self.kind_filter {
+                match self.routes.kind_filter {
                     RuleKindFilter::All => {}
                     RuleKindFilter::DomainSuffix if r.rule_type != RuleType::DomainSuffix => {
                         return false;
@@ -374,12 +374,12 @@ impl SurgePilotApp {
             })
             .collect();
 
-        let has_filters = self.filter_group_id.is_some()
-            || self.kind_filter != RuleKindFilter::All
-            || self.only_enabled_filter;
+        let has_filters = self.routes.filter_group_id.is_some()
+            || self.routes.kind_filter != RuleKindFilter::All
+            || self.routes.only_enabled_filter;
 
         // On-demand Service Bundles strip
-        let bundles_bar = if self.bundles_open {
+        let bundles_bar = if self.routes.bundles_open {
             Some(self.render_bundles_bar(p, cx).into_any_element())
         } else {
             None
@@ -402,7 +402,7 @@ impl SurgePilotApp {
                 } else {
                     raw_query.clone()
                 };
-                let prefill_rt = self.new_rule_type;
+                let prefill_rt = self.routes.new_rule_type;
                 vec![
                     v_flex()
                         .w_full()
@@ -499,9 +499,9 @@ impl SurgePilotApp {
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(p.surface_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.filter_group_id = None;
-                                                this.kind_filter = RuleKindFilter::All;
-                                                this.only_enabled_filter = false;
+                                                this.routes.filter_group_id = None;
+                                                this.routes.kind_filter = RuleKindFilter::All;
+                                                this.routes.only_enabled_filter = false;
                                                 cx.notify();
                                             }))
                                             .child("重置筛选"),
@@ -514,21 +514,21 @@ impl SurgePilotApp {
                 filtered_rules
                     .into_iter()
                     .map(|r| {
-                        let is_dirty = self.cached_dirty_ids.contains(&r.id);
+                        let is_dirty = self.routes.cached_dirty_ids.contains(&r.id);
                         self.render_rule_row(r, is_dirty, mono.clone(), p, cx)
                             .into_any_element()
                     })
                     .collect()
             };
 
-        let inspector_drawer = if self.inspector_mounted {
+        let inspector_drawer = if self.routes.inspector_mounted {
             let spring = SpringAnimation::new(SpringConfig::new(420.0, 34.0, 1.0))
-                .to(if self.inspector_open {
+                .to(if self.routes.inspector_open {
                     px(0.)
                 } else {
                     px(-332.)
                 })
-                .from(if self.inspector_slide_from_edge {
+                .from(if self.routes.inspector_slide_from_edge {
                     px(-332.)
                 } else {
                     px(0.)
@@ -545,7 +545,7 @@ impl SurgePilotApp {
                     .border_l_1()
                     .border_color(p.border_strong)
                     .shadow(p.floating_shadows())
-                    .when(self.inspector_open, |el| {
+                    .when(self.routes.inspector_open, |el| {
                         el.occlude()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -605,19 +605,19 @@ impl SurgePilotApp {
                                             .py(px(3.))
                                             .rounded_md()
                                             .border_1()
-                                            .border_color(if self.only_enabled_filter {
+                                            .border_color(if self.routes.only_enabled_filter {
                                                 p.accent
                                             } else {
                                                 p.border
                                             })
-                                            .bg(if self.only_enabled_filter {
+                                            .bg(if self.routes.only_enabled_filter {
                                                 p.accent_soft
                                             } else {
                                                 p.surface_subtle
                                             })
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if self.only_enabled_filter {
+                                            .text_color(if self.routes.only_enabled_filter {
                                                 p.accent
                                             } else {
                                                 p.fg_muted
@@ -625,8 +625,8 @@ impl SurgePilotApp {
                                             .cursor_pointer()
                                             .hover(move |s| s.text_color(p.fg))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.only_enabled_filter =
-                                                    !this.only_enabled_filter;
+                                                this.routes.only_enabled_filter =
+                                                    !this.routes.only_enabled_filter;
                                                 cx.notify();
                                             }))
                                             .child("仅看启用"),
@@ -644,9 +644,9 @@ impl SurgePilotApp {
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(p.accent_soft))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.filter_group_id = None;
-                                                    this.kind_filter = RuleKindFilter::All;
-                                                    this.only_enabled_filter = false;
+                                                    this.routes.filter_group_id = None;
+                                                    this.routes.kind_filter = RuleKindFilter::All;
+                                                    this.routes.only_enabled_filter = false;
                                                     cx.notify();
                                                 }))
                                                 .child("清空筛选"),
@@ -772,10 +772,10 @@ impl SurgePilotApp {
     ) -> impl IntoElement {
         let rid = rule.id;
         let is_selected =
-            self.inspector_open && self.inspector_mode == Some(InspectorMode::EditRule(rid));
-        let is_group_picker_open = self.editing_rule_id == Some(rid);
+            self.routes.inspector_open && self.routes.inspector_mode == Some(InspectorMode::EditRule(rid));
+        let is_group_picker_open = self.routes.editing_rule_id == Some(rid);
         let is_highlighted = self
-            .highlighted_rule_value
+            .routes.highlighted_rule_value
             .as_deref()
             .is_some_and(|v| v.eq_ignore_ascii_case(&rule.value));
         let current_group_label = self.workspace.group_label(&rule.group);
@@ -787,8 +787,8 @@ impl SurgePilotApp {
         let has_children =
             rule.rule_type.is_app() && rule_has_flag(&rule.extra_flags, "include-children");
 
-        let app_icon = self.cached_rule_icons.get(&rid).cloned();
-        let rule_hits = self.cached_rule_hits.get(&rid).copied().unwrap_or(0);
+        let app_icon = self.routes.cached_rule_icons.get(&rid).cloned();
+        let rule_hits = self.routes.cached_rule_hits.get(&rid).copied().unwrap_or(0);
 
         // Compact inline policy picker when clicking the policy pill directly
         let quick_picker = if is_group_picker_open {
@@ -834,7 +834,7 @@ impl SurgePilotApp {
                 .collect();
 
             Some(animated_panel(
-                SharedString::from(format!("picker-{rid}-{}", self.picker_seq)),
+                SharedString::from(format!("picker-{rid}-{}", self.routes.picker_seq)),
                 h_flex()
                     .w_full()
                     .px_4()
@@ -1030,11 +1030,11 @@ impl SurgePilotApp {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.editing_rule_id = if this.editing_rule_id == Some(rid)
+                                        this.routes.editing_rule_id = if this.routes.editing_rule_id == Some(rid)
                                         {
                                             None
                                         } else {
-                                            this.picker_seq = this.picker_seq.wrapping_add(1);
+                                            this.routes.picker_seq = this.routes.picker_seq.wrapping_add(1);
                                             Some(rid)
                                         };
                                         cx.notify();
@@ -1107,7 +1107,7 @@ impl SurgePilotApp {
         let chips: Vec<_> = SERVICE_BUNDLES
             .iter()
             .map(|b| {
-                let active = self.selected_bundle_id == Some(b.id);
+                let active = self.routes.selected_bundle_id == Some(b.id);
                 let bid = b.id;
                 h_flex()
                     .id(SharedString::from(format!("bundle-{bid}")))
@@ -1133,10 +1133,10 @@ impl SurgePilotApp {
                             .hover(move |s| s.bg(p.surface_hover).text_color(p.fg))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_bundle_id = if this.selected_bundle_id == Some(bid) {
+                        this.routes.selected_bundle_id = if this.routes.selected_bundle_id == Some(bid) {
                             None
                         } else {
-                            this.bundle_seq = this.bundle_seq.wrapping_add(1);
+                            this.routes.bundle_seq = this.routes.bundle_seq.wrapping_add(1);
                             Some(bid)
                         };
                         cx.notify();
@@ -1150,7 +1150,7 @@ impl SurgePilotApp {
             })
             .collect();
 
-        let group_assign = self.selected_bundle_id.and_then(|bid| {
+        let group_assign = self.routes.selected_bundle_id.and_then(|bid| {
             let bundle = SERVICE_BUNDLES.iter().find(|b| b.id == bid)?;
             let pills: Vec<_> = self
                 .workspace
@@ -1243,8 +1243,8 @@ impl SurgePilotApp {
                                 .cursor_pointer()
                                 .hover(move |s| s.text_color(p.fg))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.bundles_open = false;
-                                    this.selected_bundle_id = None;
+                                    this.routes.bundles_open = false;
+                                    this.routes.selected_bundle_id = None;
                                     cx.notify();
                                 }))
                                 .child("收起"),
@@ -1267,14 +1267,14 @@ impl SurgePilotApp {
         let query_owned = clean_query.to_string();
         let query_for_test = query_owned.clone();
         let query_for_composer = query_owned.clone();
-        let rt_for_composer = self.new_rule_type;
-        let is_loading_live = !self.new_rule_type.is_app()
+        let rt_for_composer = self.routes.new_rule_type;
+        let is_loading_live = !self.routes.new_rule_type.is_app()
             && self
-                .diag_loading_query
+                .diag.loading_query
                 .as_deref()
                 .is_some_and(|q| q.eq_ignore_ascii_case(clean_query));
         let last_explain = self
-            .diag_history
+            .diag.history
             .iter()
             .find(|r| r.query.eq_ignore_ascii_case(clean_query));
 
@@ -1412,7 +1412,7 @@ impl SurgePilotApp {
                             h_flex()
                                 .items_center()
                                 .gap_1p5()
-                                .when(!self.new_rule_type.is_app() && self.surge_cli_ready, |el| {
+                                .when(!self.routes.new_rule_type.is_app() && self.surge_cli_ready, |el| {
                                     el.child(
                                         div()
                                             .id("lookup-check-cli")

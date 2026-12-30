@@ -895,16 +895,7 @@ impl SurgePilotApp {
             );
 
         Some(
-            div()
-                .id("mihomo-core-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
+            super::components::modal_backdrop("mihomo-core-modal-backdrop", p)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.close_mihomo_core_modal(cx)),

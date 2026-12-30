@@ -1069,16 +1069,7 @@ impl SurgePilotApp {
             );
 
         Some(
-            div()
-                .id("export-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
+            super::components::modal_backdrop("export-modal-backdrop", p)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.close_export_modal(cx)),
@@ -1945,16 +1936,7 @@ impl SurgePilotApp {
             );
 
         Some(
-            div()
-                .id("import-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
+            super::components::modal_backdrop("import-modal-backdrop", p)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.close_import_modal(cx)),

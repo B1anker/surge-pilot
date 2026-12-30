@@ -20,23 +20,23 @@ impl SurgePilotApp {
             quick_groups.push(direct.clone());
         }
 
-        let is_month_mode = self.traffic_preset_override == Some(TrafficWindow::ThisMonth);
+        let is_month_mode = self.traffic.preset_override == Some(TrafficWindow::ThisMonth);
         let full_hours: Vec<HourlyTrafficPoint> = self
-            .hourly_traffic
+            .traffic.hourly
             .as_ref()
             .map(|h| h.hours.clone())
             .unwrap_or_default();
         let hourly_slice = if !is_month_mode {
-            self.hourly_traffic
+            self.traffic.hourly
                 .as_ref()
-                .and_then(|h| h.slice_by_fraction(self.zoom_start, self.zoom_end))
+                .and_then(|h| h.slice_by_fraction(self.traffic.zoom_start, self.traffic.zoom_end))
         } else {
             None
         };
 
         // Determine active Surge traffic-stat window (for exact policy & per-app breakdowns)
         let active_stat_window: Option<TrafficWindow> =
-            if let Some(preset) = self.traffic_preset_override {
+            if let Some(preset) = self.traffic.preset_override {
                 Some(preset)
             } else if let Some((_, ref slice_sum)) = hourly_slice {
                 slice_sum.matched_window
@@ -50,7 +50,7 @@ impl SurgePilotApp {
 
         let range_title = if is_month_mode {
             "本月累计".to_string()
-        } else if let Some(preset) = self.traffic_preset_override {
+        } else if let Some(preset) = self.traffic.preset_override {
             preset.title_label().to_string()
         } else if let Some((_, ref s)) = hourly_slice {
             if s.is_full_day {
@@ -64,7 +64,7 @@ impl SurgePilotApp {
 
         let range_short = if is_month_mode {
             "本月".to_string()
-        } else if let Some(preset) = self.traffic_preset_override {
+        } else if let Some(preset) = self.traffic.preset_override {
             preset.short_label().to_string()
         } else if let Some((_, ref s)) = hourly_slice {
             if s.is_full_day {
@@ -79,19 +79,19 @@ impl SurgePilotApp {
         // Build per-app traffic rows synchronized to the active Surge window
         let app_window = active_stat_window.unwrap_or(TrafficWindow::Today);
         let (app_rows, scope_app_count, scope_total_bytes): (Vec<TrafficAppRow>, usize, u64) =
-            if !self.traffic_stat_db.is_empty() {
-                let (procs, count, total_b) = self.traffic_stat_db.top_processes(app_window, 24);
+            if !self.traffic.stat_db.is_empty() {
+                let (procs, count, total_b) = self.traffic.stat_db.top_processes(app_window, 24);
                 let rows = procs
                     .into_iter()
                     .map(|(process, pair)| {
                         let (hosts, total_hits, note) = match app_window {
                             TrafficWindow::ThisMonth => {
                                 if let Some(g) =
-                                    find_hosts_for_process(&self.process_breakdown.month, &process)
+                                    find_hosts_for_process(&self.traffic.process_breakdown.month, &process)
                                 {
                                     (g.hosts.clone(), g.total_hits, "本月域名明细")
                                 } else if let Some(g) =
-                                    find_hosts_for_process(&self.process_breakdown.today, &process)
+                                    find_hosts_for_process(&self.traffic.process_breakdown.today, &process)
                                 {
                                     (g.hosts.clone(), g.total_hits, "今日域名明细")
                                 } else {
@@ -100,11 +100,11 @@ impl SurgePilotApp {
                             }
                             TrafficWindow::M5 | TrafficWindow::M15 | TrafficWindow::M60 => {
                                 if let Some(g) =
-                                    find_hosts_for_process(&self.live_traffic, &process)
+                                    find_hosts_for_process(&self.traffic.live, &process)
                                 {
                                     (g.hosts.clone(), g.total_hits, "近期连接明细")
                                 } else if let Some(g) =
-                                    find_hosts_for_process(&self.process_breakdown.today, &process)
+                                    find_hosts_for_process(&self.traffic.process_breakdown.today, &process)
                                 {
                                     (g.hosts.clone(), g.total_hits, "今日域名参考")
                                 } else {
@@ -113,11 +113,11 @@ impl SurgePilotApp {
                             }
                             _ => {
                                 if let Some(g) =
-                                    find_hosts_for_process(&self.process_breakdown.today, &process)
+                                    find_hosts_for_process(&self.traffic.process_breakdown.today, &process)
                                 {
                                     (g.hosts.clone(), g.total_hits, "今日域名明细")
                                 } else if let Some(g) =
-                                    find_hosts_for_process(&self.live_traffic, &process)
+                                    find_hosts_for_process(&self.traffic.live, &process)
                                 {
                                     (g.hosts.clone(), g.total_hits, "近期连接明细")
                                 } else {
@@ -136,9 +136,9 @@ impl SurgePilotApp {
                     })
                     .collect();
                 (rows, count, total_b)
-            } else if !self.process_breakdown.today.is_empty() {
+            } else if !self.traffic.process_breakdown.today.is_empty() {
                 let rows = self
-                    .process_breakdown
+                    .traffic.process_breakdown
                     .today
                     .iter()
                     .map(|g| TrafficAppRow {
@@ -152,13 +152,13 @@ impl SurgePilotApp {
                     .collect();
                 (
                     rows,
-                    self.process_breakdown.today_app_count,
-                    self.process_breakdown.today_total_bytes,
+                    self.traffic.process_breakdown.today_app_count,
+                    self.traffic.process_breakdown.today_total_bytes,
                 )
             } else {
-                let sum: u64 = self.live_traffic.iter().map(|a| a.total_bytes()).sum();
+                let sum: u64 = self.traffic.live.iter().map(|a| a.total_bytes()).sum();
                 let rows = self
-                    .live_traffic
+                    .traffic.live
                     .iter()
                     .map(|g| TrafficAppRow {
                         process: g.process.clone(),
@@ -169,7 +169,7 @@ impl SurgePilotApp {
                         host_period_note: "近期连接明细",
                     })
                     .collect();
-                (rows, self.live_traffic.len(), sum)
+                (rows, self.traffic.live.len(), sum)
             };
 
         let max_app_bytes = app_rows
@@ -182,7 +182,7 @@ impl SurgePilotApp {
         // ---------------------------------------------------------------------
         // Top 4 Telemetry KPI Cards (all synchronized to the selected time range)
         // ---------------------------------------------------------------------
-        let (down_rate_str, up_rate_str) = if let Some(ref ts) = self.traffic_summary {
+        let (down_rate_str, up_rate_str) = if let Some(ref ts) = self.traffic.summary {
             (format_rate(ts.down_rate_bps), format_rate(ts.up_rate_bps))
         } else {
             ("—".to_string(), "—".to_string())
@@ -190,23 +190,23 @@ impl SurgePilotApp {
 
         // KPI 2: Selected Time-Range Total Traffic
         let today_full_bytes = self
-            .hourly_traffic
+            .traffic.hourly
             .as_ref()
             .map(|h| h.total_today_bytes())
             .unwrap_or_else(|| {
-                self.traffic_stat_db
+                self.traffic.stat_db
                     .global_pair(TrafficWindow::Today)
                     .total()
             })
             .max(1);
 
         let (kpi2_title, kpi2_tag, kpi2_total_str, kpi2_split_str) = if is_month_mode {
-            let pair = self.traffic_stat_db.global_pair(TrafficWindow::ThisMonth);
+            let pair = self.traffic.stat_db.global_pair(TrafficWindow::ThisMonth);
             let all_time = self
-                .traffic_stat_db
+                .traffic.stat_db
                 .global
                 .total_down
-                .saturating_add(self.traffic_stat_db.global.total_up);
+                .saturating_add(self.traffic.stat_db.global.total_up);
             (
                 "本月累计总流量".to_string(),
                 if all_time > 0 {
@@ -222,7 +222,7 @@ impl SurgePilotApp {
                 ),
             )
         } else if let Some((_, ref s)) = hourly_slice {
-            if !s.is_full_day && self.traffic_preset_override.is_none() {
+            if !s.is_full_day && self.traffic.preset_override.is_none() {
                 let pct = ((s.total_bytes as f64 / today_full_bytes as f64) * 100.0).round() as u32;
                 (
                     format!("{}–{} 区间流量", s.start_hour, s.end_hour),
@@ -235,10 +235,10 @@ impl SurgePilotApp {
                         format_bytes(s.direct_bytes)
                     ),
                 )
-            } else if let Some(preset) = self.traffic_preset_override {
-                let pair = self.traffic_stat_db.global_pair(preset);
+            } else if let Some(preset) = self.traffic.preset_override {
+                let pair = self.traffic.stat_db.global_pair(preset);
                 let month_tot = self
-                    .traffic_stat_db
+                    .traffic.stat_db
                     .global_pair(TrafficWindow::ThisMonth)
                     .total();
                 (
@@ -256,9 +256,9 @@ impl SurgePilotApp {
                     ),
                 )
             } else {
-                let pair = self.traffic_stat_db.global_pair(TrafficWindow::Today);
+                let pair = self.traffic.stat_db.global_pair(TrafficWindow::Today);
                 let month_tot = self
-                    .traffic_stat_db
+                    .traffic.stat_db
                     .global_pair(TrafficWindow::ThisMonth)
                     .total();
                 (
@@ -276,8 +276,8 @@ impl SurgePilotApp {
                     ),
                 )
             }
-        } else if !self.traffic_stat_db.is_empty() {
-            let pair = self.traffic_stat_db.global_pair(app_window);
+        } else if !self.traffic.stat_db.is_empty() {
+            let pair = self.traffic.stat_db.global_pair(app_window);
             (
                 format!("{}总流量", app_window.title_label()),
                 String::new(),
@@ -300,18 +300,18 @@ impl SurgePilotApp {
         // KPI 3: Selected Time-Range Proxy vs Direct Split
         let (split_title, direct_b, proxy_b) = if is_month_mode {
             let (d, pr) = self
-                .traffic_stat_db
+                .traffic.stat_db
                 .direct_vs_proxy(TrafficWindow::ThisMonth);
             ("本月代理 / 直连分流".to_string(), d, pr)
         } else if let Some((_, ref s)) = hourly_slice {
-            if !s.is_full_day && self.traffic_preset_override.is_none() {
+            if !s.is_full_day && self.traffic.preset_override.is_none() {
                 (
                     format!("{}–{} 分流占比", s.start_hour, s.end_hour),
                     s.direct_bytes,
                     s.proxied_bytes,
                 )
-            } else if let Some(preset) = self.traffic_preset_override {
-                let (d, pr) = self.traffic_stat_db.direct_vs_proxy(preset);
+            } else if let Some(preset) = self.traffic.preset_override {
+                let (d, pr) = self.traffic.stat_db.direct_vs_proxy(preset);
                 (format!("{}分流占比", preset.title_label()), d, pr)
             } else {
                 (
@@ -320,10 +320,10 @@ impl SurgePilotApp {
                     s.proxied_bytes,
                 )
             }
-        } else if !self.traffic_stat_db.is_empty() {
-            let (d, pr) = self.traffic_stat_db.direct_vs_proxy(app_window);
+        } else if !self.traffic.stat_db.is_empty() {
+            let (d, pr) = self.traffic.stat_db.direct_vs_proxy(app_window);
             (format!("{}分流占比", app_window.title_label()), d, pr)
-        } else if let Some(ref ts) = self.traffic_summary {
+        } else if let Some(ref ts) = self.traffic.summary {
             ("本次运行分流".to_string(), ts.direct_bytes, ts.proxy_bytes)
         } else {
             ("代理 / 直连分流".to_string(), 0, 0)
@@ -621,18 +621,18 @@ impl SurgePilotApp {
         // ---------------------------------------------------------------------
         // Dual Vector Charts Row: AreaChart + ECharts DataZoom Slider | Policy Donut
         // ---------------------------------------------------------------------
-        let has_chart_data = !full_hours.is_empty() || !self.traffic_stat_db.is_empty();
+        let has_chart_data = !full_hours.is_empty() || !self.traffic.stat_db.is_empty();
         let charts_row: Option<AnyElement> = if !has_chart_data {
             None
         } else {
             let show_hourly_chart = !is_month_mode && hourly_slice.is_some();
-            let last_month_tot = self.traffic_stat_db.global.last_month.total();
+            let last_month_tot = self.traffic.stat_db.global.last_month.total();
             let month_tot_global = self
-                .traffic_stat_db
+                .traffic.stat_db
                 .global_pair(TrafficWindow::ThisMonth)
                 .total();
             let (d_m, pr_m) = self
-                .traffic_stat_db
+                .traffic.stat_db
                 .direct_vs_proxy(TrafficWindow::ThisMonth);
             let month_tot_display = month_tot_global.max(d_m.saturating_add(pr_m));
 
@@ -719,10 +719,10 @@ impl SurgePilotApp {
                     .map(|(preset, id_str, label)| {
                         let is_active = match preset {
                             TrafficWindow::Today => {
-                                self.traffic_preset_override.is_none()
+                                self.traffic.preset_override.is_none()
                                     && hourly_slice.as_ref().is_none_or(|(_, s)| s.is_full_day)
                             }
-                            other => self.traffic_preset_override == Some(other),
+                            other => self.traffic.preset_override == Some(other),
                         };
                         div()
                             .id(id_str)
@@ -756,17 +756,17 @@ impl SurgePilotApp {
                 let sel_start = if is_month_mode {
                     0.0_f32
                 } else {
-                    self.zoom_start.clamp(0.0, 1.0 - min_span)
+                    self.traffic.zoom_start.clamp(0.0, 1.0 - min_span)
                 };
                 let sel_end = if is_month_mode {
                     1.0_f32
                 } else {
-                    self.zoom_end.clamp(sel_start + min_span, 1.0)
+                    self.traffic.zoom_end.clamp(sel_start + min_span, 1.0)
                 };
                 let sel_width = (sel_end - sel_start).max(min_span);
                 let is_zoomed = !is_month_mode && (sel_start > 0.005 || sel_end < 0.995);
                 let dragging_move = self
-                    .zoom_drag
+                    .traffic.zoom_drag
                     .is_some_and(|d| d.kind == ZoomDragKind::MoveWindow);
 
                 let mini_max_mb = full_hours
@@ -816,7 +816,7 @@ impl SurgePilotApp {
                     String::new()
                 };
 
-                let bounds_cell = self.zoom_bounds.clone();
+                let bounds_cell = self.traffic.zoom_bounds.clone();
                 let entity_weak = cx.weak_entity();
                 let interactive_layer = canvas(
                     |bounds, _, _| bounds,
@@ -844,8 +844,8 @@ impl SurgePilotApp {
                                 }
                                 let w = f32::from(b_down.size.width).max(1.0);
                                 let x = f32::from(ev.position.x - b_down.origin.x);
-                                let s_px = app.zoom_start * w;
-                                let e_px = app.zoom_end * w;
+                                let s_px = app.traffic.zoom_start * w;
+                                let e_px = app.traffic.zoom_end * w;
                                 let near_l = (x - s_px).abs() <= 12.0;
                                 let near_r = (x - e_px).abs() <= 12.0;
 
@@ -864,19 +864,19 @@ impl SurgePilotApp {
                                 } else {
                                     // Clicked outside selection: center current span around click
                                     let click_f = (x / w).clamp(0.0, 1.0);
-                                    let span = (app.zoom_end - app.zoom_start).clamp(min_span, 1.0);
+                                    let span = (app.traffic.zoom_end - app.traffic.zoom_start).clamp(min_span, 1.0);
                                     let ns = (click_f - span * 0.5).clamp(0.0, 1.0 - span);
-                                    app.zoom_start = ns;
-                                    app.zoom_end = ns + span;
+                                    app.traffic.zoom_start = ns;
+                                    app.traffic.zoom_end = ns + span;
                                     ZoomDragKind::MoveWindow
                                 };
 
-                                app.traffic_preset_override = None;
-                                app.zoom_drag = Some(ZoomDragState {
+                                app.traffic.preset_override = None;
+                                app.traffic.zoom_drag = Some(ZoomDragState {
                                     kind,
                                     origin_x: ev.position.x,
-                                    origin_start: app.zoom_start,
-                                    origin_end: app.zoom_end,
+                                    origin_start: app.traffic.zoom_start,
+                                    origin_end: app.traffic.zoom_end,
                                 });
                                 cx.stop_propagation();
                                 cx.notify();
@@ -890,11 +890,11 @@ impl SurgePilotApp {
                                 return;
                             }
                             let _ = e_move.update(cx, |app, cx| {
-                                let Some(drag) = app.zoom_drag else {
+                                let Some(drag) = app.traffic.zoom_drag else {
                                     return;
                                 };
                                 if !ev.dragging() {
-                                    app.zoom_drag = None;
+                                    app.traffic.zoom_drag = None;
                                     cx.notify();
                                     return;
                                 }
@@ -903,22 +903,22 @@ impl SurgePilotApp {
                                 let dx = f32::from(ev.position.x - drag.origin_x) / w;
                                 match drag.kind {
                                     ZoomDragKind::LeftHandle => {
-                                        app.zoom_start = (drag.origin_start + dx)
+                                        app.traffic.zoom_start = (drag.origin_start + dx)
                                             .clamp(0.0, (drag.origin_end - min_span).max(0.0));
                                     }
                                     ZoomDragKind::RightHandle => {
-                                        app.zoom_end = (drag.origin_end + dx)
+                                        app.traffic.zoom_end = (drag.origin_end + dx)
                                             .clamp((drag.origin_start + min_span).min(1.0), 1.0);
                                     }
                                     ZoomDragKind::MoveWindow => {
                                         let span = (drag.origin_end - drag.origin_start)
                                             .clamp(min_span, 1.0);
                                         let ns = (drag.origin_start + dx).clamp(0.0, 1.0 - span);
-                                        app.zoom_start = ns;
-                                        app.zoom_end = ns + span;
+                                        app.traffic.zoom_start = ns;
+                                        app.traffic.zoom_end = ns + span;
                                     }
                                 }
-                                app.traffic_preset_override = None;
+                                app.traffic.preset_override = None;
                                 cx.notify();
                             });
                         });
@@ -929,7 +929,7 @@ impl SurgePilotApp {
                                 return;
                             }
                             let _ = e_up.update(cx, |app, cx| {
-                                if app.zoom_drag.take().is_some() {
+                                if app.traffic.zoom_drag.take().is_some() {
                                     cx.notify();
                                 }
                             });
@@ -1281,7 +1281,7 @@ impl SurgePilotApp {
                                 .label_color(|d| d.color)
                                 .tooltip_title(|d| d.full_name.clone())
                                 .tooltip_value(|d, _| d.tooltip_detail.clone())
-                                .appear_key(self.telemetry_seq),
+                                .appear_key(self.traffic.telemetry_seq),
                         )
                         .into_any_element()
                 };
@@ -1511,7 +1511,7 @@ impl SurgePilotApp {
                                         };
                                         SharedString::from(format_bytes(b))
                                     })
-                                    .appear_key(self.telemetry_seq),
+                                    .appear_key(self.traffic.telemetry_seq),
                             )
                             .into_any_element()
                     },
@@ -1549,10 +1549,10 @@ impl SurgePilotApp {
                     direct_b.saturating_add(proxy_b),
                     "区间总量".to_string(),
                 )
-            } else if !self.traffic_stat_db.is_empty() {
-                let (pols, cnt) = self.traffic_stat_db.top_policies_grouped(app_window, 5);
+            } else if !self.traffic.stat_db.is_empty() {
+                let (pols, cnt) = self.traffic.stat_db.top_policies_grouped(app_window, 5);
                 let tot = self
-                    .traffic_stat_db
+                    .traffic.stat_db
                     .global_pair(app_window)
                     .total()
                     .max(pols.iter().map(|x| x.bytes).sum());
@@ -1564,7 +1564,7 @@ impl SurgePilotApp {
                     tot,
                     format!("{}总量", app_window.short_label()),
                 )
-            } else if let Some(ref ht) = self.hourly_traffic {
+            } else if let Some(ref ht) = self.traffic.hourly {
                 let pols = ht.top_policies_grouped(5);
                 let cnt = ht
                     .policies
@@ -1766,7 +1766,7 @@ impl SurgePilotApp {
                                                     pct
                                                 ))
                                             })
-                                            .appear_key(self.telemetry_seq),
+                                            .appear_key(self.traffic.telemetry_seq),
                                     )
                                     // Centered total inside the donut hole
                                     .child(
@@ -1827,7 +1827,7 @@ impl SurgePilotApp {
         let all_app_keys: Vec<String> = app_rows.iter().map(|a| a.process.clone()).collect();
         let any_expanded = all_app_keys
             .iter()
-            .any(|k| self.expanded_traffic_apps.contains_key(k));
+            .any(|k| self.traffic.expanded_apps.contains_key(k));
 
         let scope_summary_pill = if is_historical_slice {
             format!(
@@ -1913,14 +1913,14 @@ impl SurgePilotApp {
                                 .hover(move |s| s.border_color(p.accent).text_color(p.accent))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if any_expanded {
-                                        this.expanded_traffic_apps.clear();
+                                        this.traffic.expanded_apps.clear();
                                     } else {
                                         for k in &keys_for_toggle {
-                                            if !this.expanded_traffic_apps.contains_key(k) {
-                                                this.traffic_expand_seq =
-                                                    this.traffic_expand_seq.wrapping_add(1);
-                                                this.expanded_traffic_apps
-                                                    .insert(k.clone(), this.traffic_expand_seq);
+                                            if !this.traffic.expanded_apps.contains_key(k) {
+                                                this.traffic.expand_seq =
+                                                    this.traffic.expand_seq.wrapping_add(1);
+                                                this.traffic.expanded_apps
+                                                    .insert(k.clone(), this.traffic.expand_seq);
                                             }
                                         }
                                     }
@@ -1947,12 +1947,12 @@ impl SurgePilotApp {
                             .py_1()
                             .rounded_lg()
                             .border_1()
-                            .border_color(if self.live_auto_refresh {
+                            .border_color(if self.traffic.auto_refresh {
                                 p.success.opacity(0.40)
                             } else {
                                 p.border
                             })
-                            .bg(if self.live_auto_refresh {
+                            .bg(if self.traffic.auto_refresh {
                                 p.success.opacity(if p.is_dark { 0.14 } else { 0.09 })
                             } else {
                                 p.surface
@@ -1961,7 +1961,7 @@ impl SurgePilotApp {
                             .gap_1p5()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if self.live_auto_refresh {
+                            .text_color(if self.traffic.auto_refresh {
                                 p.success
                             } else {
                                 p.fg_muted
@@ -1972,14 +1972,14 @@ impl SurgePilotApp {
                                 this.toggle_live_auto_refresh(cx);
                             }))
                             .child(color_dot(
-                                if self.live_auto_refresh {
+                                if self.traffic.auto_refresh {
                                     p.success
                                 } else {
                                     p.fg_muted
                                 },
                                 px(6.),
                             ))
-                            .child(if self.live_auto_refresh {
+                            .child(if self.traffic.auto_refresh {
                                 "自动刷新 · 1s"
                             } else {
                                 "已暂停刷新"
@@ -2052,7 +2052,7 @@ impl SurgePilotApp {
                     };
                     let app_bar_w =
                         ((app_total as f32 / max_app_bytes as f32) * 84.0).clamp(6.0, 84.0);
-                    let expand_seq = self.expanded_traffic_apps.get(&app.process).copied();
+                    let expand_seq = self.traffic.expanded_apps.get(&app.process).copied();
                     let is_expanded = expand_seq.is_some();
 
                     let app_group_pills: Vec<_> = quick_groups

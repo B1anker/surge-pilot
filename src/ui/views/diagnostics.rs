@@ -3,7 +3,7 @@ use super::*;
 impl SurgePilotApp {
     pub(in crate::ui) fn render_diagnostics_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_mode(self.is_dark);
-        let is_diag_busy = self.diag_loading_query.is_some();
+        let is_diag_busy = self.diag.loading_query.is_some();
 
         let quick_domains = [
             "baidu.com",
@@ -34,7 +34,7 @@ impl SurgePilotApp {
                             .border_color(p.accent.opacity(0.5))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.diag_input.update(cx, |inp, cx| {
+                        this.diag.input.update(cx, |inp, cx| {
                             inp.set_value(d.to_string(), window, cx);
                         });
                         this.run_diagnostics_for(d, cx);
@@ -43,7 +43,7 @@ impl SurgePilotApp {
             })
             .collect();
 
-        let history_cards: Vec<AnyElement> = if self.diag_history.is_empty() {
+        let history_cards: Vec<AnyElement> = if self.diag.history.is_empty() {
             vec![
                 card(p)
                     .p_10()
@@ -79,7 +79,7 @@ impl SurgePilotApp {
                     .into_any_element(),
             ]
         } else {
-            self.diag_history
+            self.diag.history
                 .iter()
                 .enumerate()
                 .map(|(idx, exp)| {
@@ -298,7 +298,7 @@ impl SurgePilotApp {
                                                     .text_color(p.accent),
                                             )
                                             .child(div().flex_1().child(
-                                                Input::new(&self.diag_input).appearance(false),
+                                                Input::new(&self.diag.input).appearance(false),
                                             )),
                                     )
                                     .child(

@@ -5,15 +5,15 @@ use crate::surge::load_group_source_options;
 
 impl SurgePilotApp {
     pub(super) fn open_group_source_modal(&mut self, group_id: String, cx: &mut Context<Self>) {
-        self.group_source_modal = Some(group_id);
+        self.groups.source_modal = Some(group_id);
         cx.notify();
     }
 
     pub(super) fn close_group_source_modal(&mut self, cx: &mut Context<Self>) {
-        if self.group_source_applying {
+        if self.groups.source_applying {
             return;
         }
-        self.group_source_modal = None;
+        self.groups.source_modal = None;
         cx.notify();
     }
 
@@ -23,7 +23,7 @@ impl SurgePilotApp {
         target: GroupSourceTarget,
         cx: &mut Context<Self>,
     ) {
-        if self.group_source_applying || self.busy {
+        if self.groups.source_applying || self.busy {
             self.set_status("正在应用上一项配置变更，请稍候", true, cx);
             return;
         }
@@ -38,7 +38,7 @@ impl SurgePilotApp {
 
         let mut candidate = self.workspace.clone();
         let group_for_task = group_id.clone();
-        self.group_source_applying = true;
+        self.groups.source_applying = true;
         self.busy = true;
         self.status_message = format!("正在备份并切换「{group_id}」的订阅源…").into();
         self.status_is_error = false;
@@ -62,7 +62,7 @@ impl SurgePilotApp {
         cx.spawn(async move |this, cx| {
             let (candidate, result, resources, backups) = task.await;
             let _ = this.update(cx, move |app, cx| {
-                app.group_source_applying = false;
+                app.groups.source_applying = false;
                 app.busy = false;
                 app.backups = backups;
                 app.backups_panel.invalidate_caches();
@@ -78,9 +78,9 @@ impl SurgePilotApp {
                         if let Some(list) = resources {
                             app.external_resources = list;
                         }
-                        app.group_source_modal = None;
-                        app.expanded_group_nodes = Some(group_id.clone());
-                        app.group_expand_seq = app.group_expand_seq.wrapping_add(1);
+                        app.groups.source_modal = None;
+                        app.groups.expanded_nodes = Some(group_id.clone());
+                        app.groups.expand_seq = app.groups.expand_seq.wrapping_add(1);
                         app.set_status(
                             format!("已切换「{group_id}」的订阅源并重载 Surge"),
                             false,
@@ -105,7 +105,7 @@ impl SurgePilotApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let group_id = self.group_source_modal.as_deref()?;
+        let group_id = self.groups.source_modal.as_deref()?;
         let group = self
             .workspace
             .groups
@@ -135,7 +135,7 @@ impl SurgePilotApp {
                 let target = opt.target.clone();
                 let gid = group_id.to_string();
                 let is_current = opt.is_current;
-                let clickable = !is_current && !self.group_source_applying && read_only_hint.is_none();
+                let clickable = !is_current && !self.groups.source_applying && read_only_hint.is_none();
                 let icon = match &opt.target {
                     GroupSourceTarget::AllProxies => IconName::Network,
                     GroupSourceTarget::PolicyPath(src) if src.contains("://") => IconName::Globe,
@@ -399,7 +399,7 @@ impl SurgePilotApp {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
-                            .when(self.group_source_applying, |el| {
+                            .when(self.groups.source_applying, |el| {
                                 el.child(spinning_icon(
                                     SharedString::from("group-source-spin"),
                                     px(12.),
@@ -418,14 +418,14 @@ impl SurgePilotApp {
                                     .bg(p.surface)
                                     .text_xs()
                                     .text_color(p.fg)
-                                    .when(!self.group_source_applying, |el| {
+                                    .when(!self.groups.source_applying, |el| {
                                         el.cursor_pointer()
                                             .hover(move |s| s.bg(p.surface_hover))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_group_source_modal(cx);
                                     }))
-                                    .child(if self.group_source_applying {
+                                    .child(if self.groups.source_applying {
                                         "应用中…"
                                     } else {
                                         "取消"
@@ -435,16 +435,7 @@ impl SurgePilotApp {
             );
 
         Some(
-            div()
-                .id("group-source-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
+            super::components::modal_backdrop("group-source-modal-backdrop", p)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.close_group_source_modal(cx)),

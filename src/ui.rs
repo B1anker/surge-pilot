@@ -9,16 +9,17 @@ pub mod style;
 mod subscriptions;
 mod views;
 mod chrome;
+mod components;
 mod sidebar;
+mod state;
 mod toolbar;
 
-use crate::apps::{InstalledApp, app_icon_lookup_keys, discover_installed_apps};
+use crate::apps::{app_icon_lookup_keys, discover_installed_apps};
 use crate::surge::{
-    AppTrafficGroup, BackupEntry, ChangeItem, DnsLatencyReport, ExternalResource,
-    HourlyTrafficReport, OverrideRule, PolicyGroup, ProcessTrafficBreakdown, RecentTrafficSnapshot,
-    RouteExplain, RuleType, RuleUsageStat, SERVICE_BUNDLES, SurgeWorkspace, TrafficStatDb,
-    TrafficSummary, TrafficWindow, build_rule_hits_index, display_process_name,
-    format_bytes, format_rate, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
+    AppTrafficGroup, BackupEntry, ChangeItem, ExternalResource, OverrideRule, PolicyGroup,
+    ProcessTrafficBreakdown, RecentTrafficSnapshot, RuleType, SERVICE_BUNDLES, SurgeWorkspace,
+    TrafficStatDb, TrafficWindow, build_rule_hits_index, display_process_name, format_bytes,
+    format_rate, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
@@ -193,93 +194,19 @@ pub struct SurgePilotApp {
     import_panel: export::ImportPanel,
     mihomo_core_panel: mihomo_core::MihomoCorePanel,
     app_update_modal: Entity<app_update::AppUpdateModal>,
+    routes: state::RoutesState,
+    diag: state::DiagnosticsState,
+    groups: state::GroupsState,
+    apps_cache: state::AppsCache,
+    traffic: state::TrafficState,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
     active_view: ActiveView,
     view_transition_seq: u64,
-    // Unified search & live diagnostics
-    search_input: Entity<InputState>,
-    diag_input: Entity<InputState>,
-    new_rule_type: RuleType,
-    diag_seq: u64,
-    diag_loading_query: Option<String>,
-    // Collapsible Right Inspector (Edit Rule or Create Rule)
-    inspector_open: bool,
-    inspector_mounted: bool,
-    inspector_slide_from_edge: bool,
-    inspector_unmount_seq: u64,
-    inspector_mode: Option<InspectorMode>,
-    inspector_seq: u64,
-    inspector_app_picker_open: bool,
-    // Precomputed O(1) render caches (avoid per-frame allocations during animations)
-    cached_pending_changes: Vec<ChangeItem>,
-    cached_dirty_ids: HashSet<u64>,
-    cached_rule_hits: HashMap<u64, u64>,
-    cached_total_personal_hits: u64,
-    cached_max_personal_hits: u64,
-    cached_rule_icons: HashMap<u64, Arc<Image>>,
-    // Create Rule form state
-    composer_type: RuleType,
-    composer_group: String,
-    composer_flags: String,
-    composer_error: Option<String>,
-    composer_value_input: Entity<InputState>,
-    composer_note_input: Entity<InputState>,
-    // Edit Rule form state
-    edit_type: RuleType,
-    edit_group: String,
-    edit_flags: String,
-    edit_error: Option<String>,
-    edit_value_input: Entity<InputState>,
-    edit_note_input: Entity<InputState>,
-    // Filtering & inline quick policy picker
-    filter_group_id: Option<String>,
-    kind_filter: RuleKindFilter,
-    only_enabled_filter: bool,
-    editing_rule_id: Option<u64>,
-    picker_seq: u64,
-    highlighted_rule_value: Option<String>,
-    highlight_seq: u64,
-    // Service bundles on-demand bar
-    bundles_open: bool,
-    selected_bundle_id: Option<&'static str>,
-    bundle_seq: u64,
-    // Apps & async views state
-    installed_apps: Vec<InstalledApp>,
-    app_icons: HashMap<String, Arc<Image>>,
-    apps_loaded: bool,
-    apps_scanning: bool,
-    expanded_group_nodes: Option<String>,
-    group_expand_seq: u64,
-    group_source_modal: Option<String>,
-    group_source_applying: bool,
-    testing_group_id: Option<String>,
-    traffic_loading: bool,
-    zoom_start: f32,
-    zoom_end: f32,
-    zoom_drag: Option<ZoomDragState>,
-    zoom_bounds: Rc<Cell<Bounds<Pixels>>>,
-    traffic_preset_override: Option<TrafficWindow>,
-    expanded_traffic_apps: HashMap<String, u64>,
-    traffic_expand_seq: u64,
-    live_auto_refresh: bool,
-    live_poll_seq: u64,
-    live_recent_window: String,
-    live_recent_req_count: usize,
-    traffic_summary: Option<TrafficSummary>,
-    traffic_stat_db: TrafficStatDb,
-    process_breakdown: ProcessTrafficBreakdown,
-    hourly_traffic: Option<HourlyTrafficReport>,
-    dns_latency: Option<DnsLatencyReport>,
-    rule_usage: Vec<RuleUsageStat>,
-    telemetry_seq: u64,
     ext_loading: bool,
-    group_latency_results: HashMap<String, String>,
-    live_traffic: Vec<AppTrafficGroup>,
     external_resources: Vec<ExternalResource>,
     backups: Vec<BackupEntry>,
-    diag_history: Vec<RouteExplain>,
     show_source_code: bool,
     show_private_links: bool,
     // Floating draft bar & top-right toast
@@ -401,8 +328,8 @@ impl SurgePilotApp {
 
         let sub1 = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
-                this.editing_rule_id = None;
-                let text = this.search_input.read(cx).value();
+                this.routes.editing_rule_id = None;
+                let text = this.routes.search_input.read(cx).value();
                 let t = text.trim();
                 if !t.is_empty() {
                     let looks_like_path = t.starts_with('/')
@@ -412,40 +339,40 @@ impl SurgePilotApp {
                     if looks_like_path
                         || (!t.contains('.') && t.chars().next().is_some_and(|c| c.is_uppercase()))
                     {
-                        this.new_rule_type = RuleType::ProcessName;
+                        this.routes.new_rule_type = RuleType::ProcessName;
                     } else if t.contains('.')
                         && !t.chars().any(char::is_whitespace)
-                        && this.new_rule_type == RuleType::ProcessName
-                        && !this.installed_apps.iter().any(|app| {
+                        && this.routes.new_rule_type == RuleType::ProcessName
+                        && !this.apps_cache.installed.iter().any(|app| {
                             app.executable.eq_ignore_ascii_case(t)
                                 || app.bundle_path.eq_ignore_ascii_case(t)
                         })
                     {
-                        this.new_rule_type = RuleType::DomainSuffix;
+                        this.routes.new_rule_type = RuleType::DomainSuffix;
                     }
                 }
-                if !this.new_rule_type.is_app() && this.new_rule_type != RuleType::DomainKeyword {
+                if !this.routes.new_rule_type.is_app() && this.routes.new_rule_type != RuleType::DomainKeyword {
                     let host = normalize_input(t, RuleType::Domain);
                     if let Some(rule) = this.workspace.rules.iter().find(|r| {
                         matches!(r.rule_type, RuleType::Domain | RuleType::DomainSuffix)
                             && r.value.eq_ignore_ascii_case(&host)
                     }) {
-                        this.new_rule_type = rule.rule_type;
+                        this.routes.new_rule_type = rule.rule_type;
                     } else if t.is_empty() {
-                        this.new_rule_type = RuleType::DomainSuffix;
+                        this.routes.new_rule_type = RuleType::DomainSuffix;
                     }
                 }
-                if this.new_rule_type == RuleType::ProcessName {
+                if this.routes.new_rule_type == RuleType::ProcessName {
                     this.ensure_apps_scanned(cx);
-                    this.diag_loading_query = None;
+                    this.diag.loading_query = None;
                 } else {
                     let q = t.to_string();
                     this.schedule_live_explain(&q, cx);
                 }
                 cx.notify();
             }
-            if matches!(ev, InputEvent::PressEnter { .. }) && !this.new_rule_type.is_app() {
-                let query = this.search_input.read(cx).value().to_string();
+            if matches!(ev, InputEvent::PressEnter { .. }) && !this.routes.new_rule_type.is_app() {
+                let query = this.routes.search_input.read(cx).value().to_string();
                 this.run_diagnostics_for(&query, cx);
             }
         });
@@ -461,8 +388,8 @@ impl SurgePilotApp {
             window,
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.composer_error = None;
-                    let text = this.composer_value_input.read(cx).value();
+                    this.routes.composer_error = None;
+                    let text = this.routes.composer_value_input.read(cx).value();
                     let t = text.trim();
                     if t.starts_with('/')
                         || t.ends_with(".app/")
@@ -494,7 +421,7 @@ impl SurgePilotApp {
             window,
             |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.edit_error = None;
+                    this.routes.edit_error = None;
                     cx.notify();
                 }
                 if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -508,7 +435,7 @@ impl SurgePilotApp {
             window,
             |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.edit_error = None;
+                    this.routes.edit_error = None;
                     cx.notify();
                 }
                 if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -545,6 +472,70 @@ impl SurgePilotApp {
             import_panel: export::ImportPanel::new(),
             mihomo_core_panel: mihomo_core::MihomoCorePanel::new(window, cx),
             app_update_modal,
+            routes: state::RoutesState {
+                search_input,
+                new_rule_type: RuleType::DomainSuffix,
+                inspector_open,
+                inspector_mounted: inspector_open,
+                inspector_slide_from_edge: false,
+                inspector_unmount_seq: 0,
+                inspector_mode,
+                inspector_seq: 1,
+                inspector_app_picker_open: false,
+                cached_pending_changes: Vec::new(),
+                cached_dirty_ids: HashSet::new(),
+                cached_rule_hits: HashMap::new(),
+                cached_total_personal_hits: 0,
+                cached_max_personal_hits: 1,
+                cached_rule_icons: HashMap::new(),
+                composer_type: RuleType::DomainSuffix,
+                composer_group: default_group,
+                composer_flags: "extended-matching".to_string(),
+                composer_error: None,
+                composer_value_input,
+                composer_note_input,
+                edit_type,
+                edit_group,
+                edit_flags,
+                edit_error: None,
+                edit_value_input,
+                edit_note_input,
+                filter_group_id: None,
+                kind_filter: RuleKindFilter::All,
+                only_enabled_filter: false,
+                editing_rule_id: None,
+                picker_seq: 0,
+                highlighted_rule_value: None,
+                highlight_seq: 0,
+                bundles_open: false,
+                selected_bundle_id: None,
+                bundle_seq: 0,
+            },
+            diag: state::DiagnosticsState::new(diag_input),
+            groups: state::GroupsState::default(),
+            apps_cache: state::AppsCache::default(),
+            traffic: state::TrafficState {
+                loading: false,
+                zoom_start: 0.0,
+                zoom_end: 1.0,
+                zoom_drag: None,
+                zoom_bounds: Rc::new(Cell::new(Bounds::default())),
+                preset_override: None,
+                expanded_apps: HashMap::new(),
+                expand_seq: 1,
+                auto_refresh: true,
+                poll_seq: 0,
+                recent_window: live_recent_window,
+                recent_req_count: live_recent_req_count,
+                summary: traffic_summary,
+                stat_db: traffic_stat_db,
+                process_breakdown,
+                hourly: hourly_traffic,
+                dns_latency,
+                rule_usage,
+                telemetry_seq: 1,
+                live: live_traffic,
+            },
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -558,80 +549,9 @@ impl SurgePilotApp {
                 ActiveView::Routes
             },
             view_transition_seq: 1,
-            search_input,
-            diag_input,
-            new_rule_type: RuleType::DomainSuffix,
-            diag_seq: 0,
-            diag_loading_query: None,
-            inspector_open,
-            inspector_mounted: inspector_open,
-            inspector_slide_from_edge: false,
-            inspector_unmount_seq: 0,
-            inspector_mode,
-            inspector_seq: 1,
-            inspector_app_picker_open: false,
-            cached_pending_changes: Vec::new(),
-            cached_dirty_ids: HashSet::new(),
-            cached_rule_hits: HashMap::new(),
-            cached_total_personal_hits: 0,
-            cached_max_personal_hits: 1,
-            cached_rule_icons: HashMap::new(),
-            composer_type: RuleType::DomainSuffix,
-            composer_group: default_group,
-            composer_flags: "extended-matching".to_string(),
-            composer_error: None,
-            composer_value_input,
-            composer_note_input,
-            edit_type,
-            edit_group,
-            edit_flags,
-            edit_error: None,
-            edit_value_input,
-            edit_note_input,
-            filter_group_id: None,
-            kind_filter: RuleKindFilter::All,
-            only_enabled_filter: false,
-            editing_rule_id: None,
-            picker_seq: 0,
-            highlighted_rule_value: None,
-            highlight_seq: 0,
-            bundles_open: false,
-            selected_bundle_id: None,
-            bundle_seq: 0,
-            installed_apps: Vec::new(),
-            app_icons: HashMap::new(),
-            apps_loaded: false,
-            apps_scanning: false,
-            expanded_group_nodes: None,
-            group_expand_seq: 0,
-            group_source_modal: None,
-            group_source_applying: false,
-            testing_group_id: None,
-            traffic_loading: false,
-            zoom_start: 0.0,
-            zoom_end: 1.0,
-            zoom_drag: None,
-            zoom_bounds: Rc::new(Cell::new(Bounds::default())),
-            traffic_preset_override: None,
-            expanded_traffic_apps: HashMap::new(),
-            traffic_expand_seq: 1,
-            live_auto_refresh: true,
-            live_poll_seq: 0,
-            live_recent_window,
-            live_recent_req_count,
-            traffic_summary,
-            traffic_stat_db,
-            process_breakdown,
-            hourly_traffic,
-            dns_latency,
-            rule_usage,
-            telemetry_seq: 1,
             ext_loading: false,
-            group_latency_results: HashMap::new(),
-            live_traffic,
             external_resources,
             backups,
-            diag_history: Vec::new(),
             show_source_code: false,
             show_private_links: false,
             floating_bar_seq: 0,
@@ -666,7 +586,7 @@ impl SurgePilotApp {
     }
 
     pub(super) fn rebuild_render_caches(&mut self) {
-        self.cached_pending_changes = self.workspace.compute_changes_against(&self.saved.rules);
+        self.routes.cached_pending_changes = self.workspace.compute_changes_against(&self.saved.rules);
 
         let saved_map: HashMap<(RuleType, String), &OverrideRule> = self
             .saved
@@ -690,9 +610,9 @@ impl SurgePilotApp {
                 dirty_ids.insert(r.id);
             }
         }
-        self.cached_dirty_ids = dirty_ids;
+        self.routes.cached_dirty_ids = dirty_ids;
 
-        let hits_idx = build_rule_hits_index(&self.rule_usage);
+        let hits_idx = build_rule_hits_index(&self.traffic.rule_usage);
         let mut rule_hits = HashMap::new();
         let mut total_hits = 0u64;
         let mut max_hits = 1u64;
@@ -711,12 +631,12 @@ impl SurgePilotApp {
                 }
             }
         }
-        self.cached_rule_hits = rule_hits;
-        self.cached_total_personal_hits = total_hits;
-        self.cached_max_personal_hits = max_hits;
+        self.routes.cached_rule_hits = rule_hits;
+        self.routes.cached_total_personal_hits = total_hits;
+        self.routes.cached_max_personal_hits = max_hits;
 
         let mut rule_icons = HashMap::new();
-        if !self.app_icons.is_empty() {
+        if !self.apps_cache.icons.is_empty() {
             for r in &self.workspace.rules {
                 if r.rule_type.is_app() {
                     if let Some(icon) = self.resolve_app_icon(&r.value) {
@@ -725,33 +645,33 @@ impl SurgePilotApp {
                 }
             }
         }
-        self.cached_rule_icons = rule_icons;
+        self.routes.cached_rule_icons = rule_icons;
     }
 
     pub(super) fn pending_changes(&self) -> &[ChangeItem] {
-        &self.cached_pending_changes
+        &self.routes.cached_pending_changes
     }
 
     pub(super) fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if open {
-            if !self.inspector_mounted {
-                self.inspector_slide_from_edge = true;
-                self.inspector_mounted = true;
+            if !self.routes.inspector_mounted {
+                self.routes.inspector_slide_from_edge = true;
+                self.routes.inspector_mounted = true;
             }
-            self.inspector_open = true;
-            self.inspector_unmount_seq = self.inspector_unmount_seq.wrapping_add(1);
+            self.routes.inspector_open = true;
+            self.routes.inspector_unmount_seq = self.routes.inspector_unmount_seq.wrapping_add(1);
             cx.notify();
         } else {
-            self.inspector_open = false;
-            self.inspector_unmount_seq = self.inspector_unmount_seq.wrapping_add(1);
-            let seq = self.inspector_unmount_seq;
+            self.routes.inspector_open = false;
+            self.routes.inspector_unmount_seq = self.routes.inspector_unmount_seq.wrapping_add(1);
+            let seq = self.routes.inspector_unmount_seq;
             cx.notify();
             let timer = cx.background_executor().timer(Duration::from_millis(320));
             cx.spawn(async move |this, cx| {
                 timer.await;
                 let _ = this.update(cx, |app, cx| {
-                    if !app.inspector_open && app.inspector_unmount_seq == seq {
-                        app.inspector_mounted = false;
+                    if !app.routes.inspector_open && app.routes.inspector_unmount_seq == seq {
+                        app.routes.inspector_mounted = false;
                         cx.notify();
                     }
                 });
@@ -767,14 +687,14 @@ impl SurgePilotApp {
             self.active_view = view;
             self.view_transition_seq = self.view_transition_seq.wrapping_add(1);
             // Stop any prior LiveTraffic polling loop immediately on view change
-            self.live_poll_seq = self.live_poll_seq.wrapping_add(1);
+            self.traffic.poll_seq = self.traffic.poll_seq.wrapping_add(1);
             if view == ActiveView::LiveTraffic {
                 self.refresh_live_traffic_with_mode(true, cx);
-                if self.live_auto_refresh {
+                if self.traffic.auto_refresh {
                     self.start_live_traffic_poller(cx);
                 }
             } else if view == ActiveView::Dns {
-                if self.dns_latency.is_none() {
+                if self.traffic.dns_latency.is_none() {
                     self.refresh_dns_latency(cx);
                 }
                 self.ensure_dns_initial_diagnosis(cx);
@@ -785,72 +705,72 @@ impl SurgePilotApp {
 
     pub(super) fn apply_traffic_preset(&mut self, w: TrafficWindow, cx: &mut Context<Self>) {
         let n = self
-            .hourly_traffic
+            .traffic.hourly
             .as_ref()
             .map(|h| h.hours.len())
             .unwrap_or(0);
         let denom = n.saturating_sub(1).max(1) as f32;
         match w {
             TrafficWindow::Today => {
-                self.zoom_start = 0.0;
-                self.zoom_end = 1.0;
-                self.traffic_preset_override = None;
+                self.traffic.zoom_start = 0.0;
+                self.traffic.zoom_end = 1.0;
+                self.traffic.preset_override = None;
             }
             TrafficWindow::ThisMonth => {
-                self.zoom_start = 0.0;
-                self.zoom_end = 1.0;
-                self.traffic_preset_override = Some(TrafficWindow::ThisMonth);
+                self.traffic.zoom_start = 0.0;
+                self.traffic.zoom_end = 1.0;
+                self.traffic.preset_override = Some(TrafficWindow::ThisMonth);
             }
             TrafficWindow::H12 => {
-                self.zoom_end = 1.0;
-                self.zoom_start = if n > 12 { (n - 12) as f32 / denom } else { 0.0 };
-                self.traffic_preset_override = Some(TrafficWindow::H12);
+                self.traffic.zoom_end = 1.0;
+                self.traffic.zoom_start = if n > 12 { (n - 12) as f32 / denom } else { 0.0 };
+                self.traffic.preset_override = Some(TrafficWindow::H12);
             }
             TrafficWindow::H6 => {
-                self.zoom_end = 1.0;
-                self.zoom_start = if n > 6 { (n - 6) as f32 / denom } else { 0.0 };
-                self.traffic_preset_override = Some(TrafficWindow::H6);
+                self.traffic.zoom_end = 1.0;
+                self.traffic.zoom_start = if n > 6 { (n - 6) as f32 / denom } else { 0.0 };
+                self.traffic.preset_override = Some(TrafficWindow::H6);
             }
             TrafficWindow::M60 => {
-                self.zoom_end = 1.0;
-                self.zoom_start = if n > 2 { (n - 2) as f32 / denom } else { 0.0 };
-                self.traffic_preset_override = Some(TrafficWindow::M60);
+                self.traffic.zoom_end = 1.0;
+                self.traffic.zoom_start = if n > 2 { (n - 2) as f32 / denom } else { 0.0 };
+                self.traffic.preset_override = Some(TrafficWindow::M60);
             }
             TrafficWindow::M5 | TrafficWindow::M15 | TrafficWindow::H24 => {
-                self.zoom_end = 1.0;
-                self.zoom_start = if matches!(w, TrafficWindow::H24) {
+                self.traffic.zoom_end = 1.0;
+                self.traffic.zoom_start = if matches!(w, TrafficWindow::H24) {
                     0.0
                 } else if n > 2 {
                     (n - 2) as f32 / denom
                 } else {
                     0.0
                 };
-                self.traffic_preset_override = Some(w);
+                self.traffic.preset_override = Some(w);
             }
         }
         cx.notify();
     }
 
     pub(super) fn reset_traffic_zoom(&mut self, cx: &mut Context<Self>) {
-        self.zoom_start = 0.0;
-        self.zoom_end = 1.0;
-        self.traffic_preset_override = None;
+        self.traffic.zoom_start = 0.0;
+        self.traffic.zoom_end = 1.0;
+        self.traffic.preset_override = None;
         cx.notify();
     }
 
     pub(super) fn toggle_traffic_app_expand(&mut self, key: String, cx: &mut Context<Self>) {
-        if self.expanded_traffic_apps.remove(&key).is_none() {
-            self.traffic_expand_seq = self.traffic_expand_seq.wrapping_add(1);
-            self.expanded_traffic_apps
-                .insert(key, self.traffic_expand_seq);
+        if self.traffic.expanded_apps.remove(&key).is_none() {
+            self.traffic.expand_seq = self.traffic.expand_seq.wrapping_add(1);
+            self.traffic.expanded_apps
+                .insert(key, self.traffic.expand_seq);
         }
         cx.notify();
     }
 
     pub(super) fn toggle_live_auto_refresh(&mut self, cx: &mut Context<Self>) {
-        self.live_auto_refresh = !self.live_auto_refresh;
-        self.live_poll_seq = self.live_poll_seq.wrapping_add(1);
-        if self.live_auto_refresh && self.active_view == ActiveView::LiveTraffic {
+        self.traffic.auto_refresh = !self.traffic.auto_refresh;
+        self.traffic.poll_seq = self.traffic.poll_seq.wrapping_add(1);
+        if self.traffic.auto_refresh && self.active_view == ActiveView::LiveTraffic {
             self.refresh_live_traffic_with_mode(true, cx);
             self.start_live_traffic_poller(cx);
         }
@@ -858,16 +778,16 @@ impl SurgePilotApp {
     }
 
     fn start_live_traffic_poller(&mut self, cx: &mut Context<Self>) {
-        self.live_poll_seq = self.live_poll_seq.wrapping_add(1);
-        let seq = self.live_poll_seq;
+        self.traffic.poll_seq = self.traffic.poll_seq.wrapping_add(1);
+        let seq = self.traffic.poll_seq;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = this
                     .update(cx, |app, cx| {
                         if app.active_view != ActiveView::LiveTraffic
-                            || !app.live_auto_refresh
-                            || app.live_poll_seq != seq
+                            || !app.traffic.auto_refresh
+                            || app.traffic.poll_seq != seq
                         {
                             return false;
                         }
@@ -913,15 +833,15 @@ impl SurgePilotApp {
     }
 
     fn flash_highlight(&mut self, value: String, cx: &mut Context<Self>) {
-        self.highlight_seq = self.highlight_seq.wrapping_add(1);
-        let seq = self.highlight_seq;
-        self.highlighted_rule_value = Some(value);
+        self.routes.highlight_seq = self.routes.highlight_seq.wrapping_add(1);
+        let seq = self.routes.highlight_seq;
+        self.routes.highlighted_rule_value = Some(value);
         let timer = cx.background_executor().timer(Duration::from_millis(2600));
         cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |app, cx| {
-                if app.highlight_seq == seq {
-                    app.highlighted_rule_value = None;
+                if app.routes.highlight_seq == seq {
+                    app.routes.highlighted_rule_value = None;
                     cx.notify();
                 }
             });
@@ -931,7 +851,7 @@ impl SurgePilotApp {
 
     fn sync_floating_bar_state(&mut self) {
         self.rebuild_render_caches();
-        let has_pending = !self.cached_pending_changes.is_empty();
+        let has_pending = !self.routes.cached_pending_changes.is_empty();
         if has_pending && !self.had_pending_changes {
             self.floating_bar_seq = self.floating_bar_seq.wrapping_add(1);
         }
@@ -957,21 +877,21 @@ impl SurgePilotApp {
             return;
         };
         let changed =
-            !self.inspector_open || self.inspector_mode != Some(InspectorMode::EditRule(rule.id));
+            !self.routes.inspector_open || self.routes.inspector_mode != Some(InspectorMode::EditRule(rule.id));
         self.set_inspector_open(true, cx);
-        self.inspector_mode = Some(InspectorMode::EditRule(rule.id));
+        self.routes.inspector_mode = Some(InspectorMode::EditRule(rule.id));
         if changed {
-            self.inspector_seq = self.inspector_seq.wrapping_add(1);
+            self.routes.inspector_seq = self.routes.inspector_seq.wrapping_add(1);
         }
-        self.editing_rule_id = None;
-        self.inspector_app_picker_open = false;
-        self.edit_type = rule.rule_type;
-        self.edit_group = rule.group.clone();
-        self.edit_flags = rule.extra_flags.clone();
-        self.edit_error = None;
-        self.edit_value_input
+        self.routes.editing_rule_id = None;
+        self.routes.inspector_app_picker_open = false;
+        self.routes.edit_type = rule.rule_type;
+        self.routes.edit_group = rule.group.clone();
+        self.routes.edit_flags = rule.extra_flags.clone();
+        self.routes.edit_error = None;
+        self.routes.edit_value_input
             .update(cx, |inp, cx| inp.set_value(rule.value.clone(), window, cx));
-        self.edit_note_input
+        self.routes.edit_note_input
             .update(cx, |inp, cx| inp.set_value(rule.note.clone(), window, cx));
         if rule.rule_type == RuleType::ProcessName {
             self.ensure_apps_scanned(cx);
@@ -980,20 +900,20 @@ impl SurgePilotApp {
     }
 
     fn resync_selected_rule_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(InspectorMode::EditRule(rid)) = self.inspector_mode {
+        if let Some(InspectorMode::EditRule(rid)) = self.routes.inspector_mode {
             if let Some(rule) = self.workspace.rules.iter().find(|r| r.id == rid).cloned() {
-                self.edit_type = rule.rule_type;
-                self.edit_group = rule.group.clone();
-                self.edit_flags = rule.extra_flags.clone();
-                self.edit_error = None;
-                self.edit_value_input
+                self.routes.edit_type = rule.rule_type;
+                self.routes.edit_group = rule.group.clone();
+                self.routes.edit_flags = rule.extra_flags.clone();
+                self.routes.edit_error = None;
+                self.routes.edit_value_input
                     .update(cx, |inp, cx| inp.set_value(rule.value, window, cx));
-                self.edit_note_input
+                self.routes.edit_note_input
                     .update(cx, |inp, cx| inp.set_value(rule.note, window, cx));
             } else if let Some(first) = self.workspace.rules.first().cloned() {
                 self.select_rule_for_inspector(first.id, window, cx);
             } else {
-                self.inspector_mode = None;
+                self.routes.inspector_mode = None;
             }
         }
     }
@@ -1001,16 +921,16 @@ impl SurgePilotApp {
     pub(super) fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = ActiveView::Routes;
         self.set_inspector_open(true, cx);
-        self.inspector_mode = Some(InspectorMode::CreateRule);
-        self.inspector_seq = self.inspector_seq.wrapping_add(1);
-        self.composer_error = None;
-        self.bundles_open = false;
-        self.selected_bundle_id = None;
-        self.inspector_app_picker_open = self.composer_type == RuleType::ProcessName;
-        if self.composer_type == RuleType::ProcessName {
+        self.routes.inspector_mode = Some(InspectorMode::CreateRule);
+        self.routes.inspector_seq = self.routes.inspector_seq.wrapping_add(1);
+        self.routes.composer_error = None;
+        self.routes.bundles_open = false;
+        self.routes.selected_bundle_id = None;
+        self.routes.inspector_app_picker_open = self.routes.composer_type == RuleType::ProcessName;
+        if self.routes.composer_type == RuleType::ProcessName {
             self.ensure_apps_scanned(cx);
         }
-        let handle = self.composer_value_input.read(cx).focus_handle(cx);
+        let handle = self.routes.composer_value_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
     }
@@ -1024,60 +944,60 @@ impl SurgePilotApp {
     ) {
         self.active_view = ActiveView::Routes;
         self.set_inspector_open(true, cx);
-        self.inspector_mode = Some(InspectorMode::CreateRule);
-        self.inspector_seq = self.inspector_seq.wrapping_add(1);
-        self.composer_error = None;
-        self.bundles_open = false;
-        self.selected_bundle_id = None;
+        self.routes.inspector_mode = Some(InspectorMode::CreateRule);
+        self.routes.inspector_seq = self.routes.inspector_seq.wrapping_add(1);
+        self.routes.composer_error = None;
+        self.routes.bundles_open = false;
+        self.routes.selected_bundle_id = None;
         self.set_composer_type(rt, cx);
-        self.composer_value_input
+        self.routes.composer_value_input
             .update(cx, |inp, cx| inp.set_value(value, window, cx));
-        let handle = self.composer_value_input.read(cx).focus_handle(cx);
+        let handle = self.routes.composer_value_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
     }
 
     pub(super) fn set_composer_type(&mut self, rt: RuleType, cx: &mut Context<Self>) {
-        if self.composer_type != rt {
-            self.composer_type = rt;
-            self.composer_flags = match rt {
+        if self.routes.composer_type != rt {
+            self.routes.composer_type = rt;
+            self.routes.composer_flags = match rt {
                 RuleType::DomainSuffix | RuleType::DomainKeyword => "extended-matching".to_string(),
                 RuleType::Domain | RuleType::ProcessName => String::new(),
             };
         }
         if rt == RuleType::ProcessName {
             self.ensure_apps_scanned(cx);
-            self.inspector_app_picker_open = true;
+            self.routes.inspector_app_picker_open = true;
         } else {
-            self.inspector_app_picker_open = false;
+            self.routes.inspector_app_picker_open = false;
         }
-        self.composer_error = None;
+        self.routes.composer_error = None;
         cx.notify();
     }
 
     pub(super) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_val = self.composer_value_input.read(cx).value().to_string();
-        let note = self.composer_note_input.read(cx).value().to_string();
-        let mut flags = self.composer_flags.clone();
-        if self.composer_type.is_app() {
+        let raw_val = self.routes.composer_value_input.read(cx).value().to_string();
+        let note = self.routes.composer_note_input.read(cx).value().to_string();
+        let mut flags = self.routes.composer_flags.clone();
+        if self.routes.composer_type.is_app() {
             flags = set_rule_flag(&flags, "extended-matching", false);
         } else {
             flags = set_rule_flag(&flags, "include-children", false);
         }
         match self.workspace.upsert_rule_with_options(
             &raw_val,
-            self.composer_type,
-            &self.composer_group,
+            self.routes.composer_type,
+            &self.routes.composer_group,
             &flags,
             &note,
         ) {
             Ok(clean) => {
-                self.composer_error = None;
-                self.filter_group_id = None;
-                self.kind_filter = RuleKindFilter::All;
-                self.composer_value_input
+                self.routes.composer_error = None;
+                self.routes.filter_group_id = None;
+                self.routes.kind_filter = RuleKindFilter::All;
+                self.routes.composer_value_input
                     .update(cx, |inp, cx| inp.set_value("", window, cx));
-                self.composer_note_input
+                self.routes.composer_note_input
                     .update(cx, |inp, cx| inp.set_value("", window, cx));
                 self.flash_highlight(clean.clone(), cx);
                 if let Some(created) = self
@@ -1085,49 +1005,49 @@ impl SurgePilotApp {
                     .rules
                     .iter()
                     .find(|r| {
-                        r.rule_type == self.composer_type && r.value.eq_ignore_ascii_case(&clean)
+                        r.rule_type == self.routes.composer_type && r.value.eq_ignore_ascii_case(&clean)
                     })
                     .cloned()
                 {
                     self.select_rule_for_inspector(created.id, window, cx);
                 }
-                let label = self.workspace.group_label(&self.composer_group);
+                let label = self.workspace.group_label(&self.routes.composer_group);
                 self.stage_change(format!("新增 {clean} →「{label}」"), cx);
             }
             Err(e) => {
-                self.composer_error = Some(e);
+                self.routes.composer_error = Some(e);
                 cx.notify();
             }
         }
     }
 
     pub(super) fn save_rule_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(InspectorMode::EditRule(rule_id)) = self.inspector_mode else {
+        let Some(InspectorMode::EditRule(rule_id)) = self.routes.inspector_mode else {
             return;
         };
-        let value = self.edit_value_input.read(cx).value().to_string();
-        let note = self.edit_note_input.read(cx).value().to_string();
-        let mut flags = self.edit_flags.clone();
-        if self.edit_type.is_app() {
+        let value = self.routes.edit_value_input.read(cx).value().to_string();
+        let note = self.routes.edit_note_input.read(cx).value().to_string();
+        let mut flags = self.routes.edit_flags.clone();
+        if self.routes.edit_type.is_app() {
             flags = set_rule_flag(&flags, "extended-matching", false);
         } else {
             flags = set_rule_flag(&flags, "include-children", false);
         }
         match self.workspace.update_rule(
             rule_id,
-            self.edit_type,
+            self.routes.edit_type,
             &value,
-            &self.edit_group,
+            &self.routes.edit_group,
             &flags,
             &note,
         ) {
             Ok(clean) => {
-                self.edit_error = None;
+                self.routes.edit_error = None;
                 self.flash_highlight(clean.clone(), cx);
                 self.stage_change(format!("更新规则 {clean}"), cx);
             }
             Err(e) => {
-                self.edit_error = Some(e);
+                self.routes.edit_error = Some(e);
                 cx.notify();
             }
         }
@@ -1172,7 +1092,7 @@ impl SurgePilotApp {
         }
         self.workspace.push_history();
         self.workspace.rules = self.saved.rules.clone();
-        self.editing_rule_id = None;
+        self.routes.editing_rule_id = None;
         self.sync_floating_bar_state();
         self.resync_selected_rule_inputs(window, cx);
         self.set_status("已放弃所有未发布变更（可按 ⌘Z 恢复）", false, cx);
@@ -1243,7 +1163,7 @@ impl SurgePilotApp {
                             .map(|r| format!(" · {} → {}", r.query, r.final_node))
                             .unwrap_or_else(|| " · 配置已读回校验".into());
                         if !routes.is_empty() {
-                            app.diag_history = routes;
+                            app.diag.history = routes;
                         }
                         app.set_status(format!("已发布 {change_count} 处变更{detail}"), false, cx);
                     }
@@ -1266,32 +1186,32 @@ impl SurgePilotApp {
     // Debounced Async Live Surge Explanation
     // -------------------------------------------------------------------------
     pub(super) fn schedule_live_explain(&mut self, raw: &str, cx: &mut Context<Self>) {
-        self.diag_seq = self.diag_seq.wrapping_add(1);
-        let seq = self.diag_seq;
-        if !self.surge_cli_ready || self.new_rule_type.is_app() {
-            self.diag_loading_query = None;
+        self.diag.seq = self.diag.seq.wrapping_add(1);
+        let seq = self.diag.seq;
+        if !self.surge_cli_ready || self.routes.new_rule_type.is_app() {
+            self.diag.loading_query = None;
             return;
         }
         let clean = normalize_input(raw, RuleType::DomainSuffix);
         if clean.is_empty() || !clean.contains('.') {
-            self.diag_loading_query = None;
+            self.diag.loading_query = None;
             return;
         }
         if self
-            .diag_history
+            .diag.history
             .iter()
             .any(|r| r.query.eq_ignore_ascii_case(&clean))
         {
-            self.diag_loading_query = None;
+            self.diag.loading_query = None;
             return;
         }
-        self.diag_loading_query = Some(clean.clone());
+        self.diag.loading_query = Some(clean.clone());
         let routing = Self::services(cx).routing;
         let timer = cx.background_executor().timer(Duration::from_millis(320));
         cx.spawn(async move |this, cx| {
             timer.await;
             let should_run = this
-                .update(cx, |app, _| app.diag_seq == seq)
+                .update(cx, |app, _| app.diag.seq == seq)
                 .unwrap_or(false);
             if !should_run {
                 return;
@@ -1302,15 +1222,15 @@ impl SurgePilotApp {
                 .spawn(async move { routing.explain_domain(&q_bg) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.diag_seq != seq {
+                if app.diag.seq != seq {
                     return;
                 }
-                app.diag_loading_query = None;
+                app.diag.loading_query = None;
                 if let Ok(info) = res {
-                    app.diag_history
+                    app.diag.history
                         .retain(|d| !d.query.eq_ignore_ascii_case(&info.query));
-                    app.diag_history.insert(0, info);
-                    app.diag_history.truncate(16);
+                    app.diag.history.insert(0, info);
+                    app.diag.history.truncate(16);
                 }
                 cx.notify();
             });
@@ -1323,10 +1243,10 @@ impl SurgePilotApp {
     }
 
     fn refresh_live_traffic_with_mode(&mut self, silent: bool, cx: &mut Context<Self>) {
-        if self.traffic_loading {
+        if self.traffic.loading {
             return;
         }
-        self.traffic_loading = true;
+        self.traffic.loading = true;
         if !silent {
             cx.notify();
         }
@@ -1337,31 +1257,31 @@ impl SurgePilotApp {
         cx.spawn(async move |this, cx| {
             let (snapshot, summary, stat_db, breakdown, hourly, usage) = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.traffic_loading = false;
-                app.live_recent_window = snapshot.time_span_label();
-                app.live_recent_req_count = snapshot.request_count;
-                app.live_traffic = snapshot.groups;
-                app.traffic_summary = summary;
+                app.traffic.loading = false;
+                app.traffic.recent_window = snapshot.time_span_label();
+                app.traffic.recent_req_count = snapshot.request_count;
+                app.traffic.live = snapshot.groups;
+                app.traffic.summary = summary;
                 if !stat_db.is_empty() {
-                    app.traffic_stat_db = stat_db;
+                    app.traffic.stat_db = stat_db;
                 }
                 if !breakdown.today.is_empty() || !breakdown.month.is_empty() {
-                    app.process_breakdown = breakdown;
+                    app.traffic.process_breakdown = breakdown;
                 }
                 if hourly.is_some() {
-                    app.hourly_traffic = hourly;
+                    app.traffic.hourly = hourly;
                 }
                 if !usage.is_empty() {
-                    app.rule_usage = usage;
+                    app.traffic.rule_usage = usage;
                     app.rebuild_render_caches();
                 }
                 if silent {
                     cx.notify();
                 } else {
-                    app.telemetry_seq = app.telemetry_seq.wrapping_add(1);
-                    let w = app.traffic_preset_override.unwrap_or(TrafficWindow::Today);
-                    let total_b = app.traffic_stat_db.global_pair(w).total();
-                    let (_, count, _) = app.traffic_stat_db.top_processes(w, 24);
+                    app.traffic.telemetry_seq = app.traffic.telemetry_seq.wrapping_add(1);
+                    let w = app.traffic.preset_override.unwrap_or(TrafficWindow::Today);
+                    let total_b = app.traffic.stat_db.global_pair(w).total();
+                    let (_, count, _) = app.traffic.stat_db.top_processes(w, 24);
                     app.set_status(
                         format!(
                             "已刷新{}：{} 个活跃应用 · 合计 {}",
@@ -1387,8 +1307,8 @@ impl SurgePilotApp {
             let report = task.await;
             let _ = this.update(cx, |app, cx| {
                 if report.is_some() {
-                    app.dns_latency = report;
-                    app.telemetry_seq = app.telemetry_seq.wrapping_add(1);
+                    app.traffic.dns_latency = report;
+                    app.traffic.telemetry_seq = app.traffic.telemetry_seq.wrapping_add(1);
                     cx.notify();
                 }
             });
@@ -1401,10 +1321,10 @@ impl SurgePilotApp {
     }
 
     pub(super) fn run_group_latency_test(&mut self, group_id: String, cx: &mut Context<Self>) {
-        if self.testing_group_id.is_some() {
+        if self.groups.testing_id.is_some() {
             return;
         }
-        self.testing_group_id = Some(group_id.clone());
+        self.groups.testing_id = Some(group_id.clone());
         cx.notify();
         let gid = group_id.clone();
         let routing = Self::services(cx).routing;
@@ -1414,15 +1334,15 @@ impl SurgePilotApp {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.testing_group_id = None;
+                app.groups.testing_id = None;
                 match res {
                     Ok(info) => {
-                        app.group_latency_results
+                        app.groups.latency_results
                             .insert(group_id.clone(), info.clone());
                         app.set_status(format!("策略组「{group_id}」测速完成：{info}"), false, cx);
                     }
                     Err(e) => {
-                        app.group_latency_results
+                        app.groups.latency_results
                             .insert(group_id.clone(), format!("测速失败: {e}"));
                         app.set_status(format!("策略组「{group_id}」测速失败: {e}"), true, cx);
                     }
@@ -1437,9 +1357,9 @@ impl SurgePilotApp {
         if clean.is_empty() {
             return;
         }
-        self.diag_seq = self.diag_seq.wrapping_add(1);
-        let seq = self.diag_seq;
-        self.diag_loading_query = Some(clean.clone());
+        self.diag.seq = self.diag.seq.wrapping_add(1);
+        let seq = self.diag.seq;
+        self.diag.loading_query = Some(clean.clone());
         cx.notify();
         let q = clean.clone();
         let routing = Self::services(cx).routing;
@@ -1449,8 +1369,8 @@ impl SurgePilotApp {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
-                if app.diag_seq == seq {
-                    app.diag_loading_query = None;
+                if app.diag.seq == seq {
+                    app.diag.loading_query = None;
                 }
                 match res {
                     Ok(info) => {
@@ -1462,10 +1382,10 @@ impl SurgePilotApp {
                         } else {
                             format!("诊断完成：{clean} → {}", info.final_node)
                         };
-                        app.diag_history
+                        app.diag.history
                             .retain(|d| !d.query.eq_ignore_ascii_case(&info.query));
-                        app.diag_history.insert(0, info);
-                        app.diag_history.truncate(16);
+                        app.diag.history.insert(0, info);
+                        app.diag.history.truncate(16);
                         app.set_status(summary, false, cx);
                     }
                     Err(e) => {
@@ -1478,7 +1398,7 @@ impl SurgePilotApp {
     }
 
     pub(super) fn run_diagnostics_from_input(&mut self, cx: &mut Context<Self>) {
-        let q = self.diag_input.read(cx).value().trim().to_string();
+        let q = self.diag.input.read(cx).value().trim().to_string();
         if !q.is_empty() {
             self.run_diagnostics_for(&q, cx);
         }
@@ -1499,7 +1419,7 @@ impl SurgePilotApp {
             self.host_undo(cx);
             return;
         }
-        self.editing_rule_id = None;
+        self.routes.editing_rule_id = None;
         if self.workspace.undo() {
             self.resync_selected_rule_inputs(window, cx);
             self.stage_change("已撤销上一步操作".to_string(), cx);
@@ -1553,17 +1473,17 @@ impl SurgePilotApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw = self.search_input.read(cx).value().trim().to_string();
+        let raw = self.routes.search_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
             return;
         }
-        let rt = self.new_rule_type;
+        let rt = self.routes.new_rule_type;
         let clean = self.workspace.upsert_rule(&raw, rt, &group_id, "");
         if clean.is_empty() {
             return;
         }
-        self.filter_group_id = None;
-        self.kind_filter = RuleKindFilter::All;
+        self.routes.filter_group_id = None;
+        self.routes.kind_filter = RuleKindFilter::All;
         self.flash_highlight(clean.clone(), cx);
         if let Some(r) = self
             .workspace
@@ -1612,8 +1532,8 @@ impl SurgePilotApp {
     ) {
         if let Some(bundle) = SERVICE_BUNDLES.iter().find(|b| b.id == bundle_id) {
             self.workspace.apply_bundle(bundle, &group_id);
-            self.selected_bundle_id = None;
-            self.bundles_open = false;
+            self.routes.selected_bundle_id = None;
+            self.routes.bundles_open = false;
             let label = self.workspace.group_label(&group_id);
             self.stage_change(
                 format!(
@@ -1634,10 +1554,10 @@ impl SurgePilotApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(val) = self.workspace.move_rule(rule_id, &group_id) {
-            self.editing_rule_id = None;
+            self.routes.editing_rule_id = None;
             self.flash_highlight(val.clone(), cx);
-            if self.inspector_mode == Some(InspectorMode::EditRule(rule_id)) {
-                self.edit_group = group_id.clone();
+            if self.routes.inspector_mode == Some(InspectorMode::EditRule(rule_id)) {
+                self.routes.edit_group = group_id.clone();
                 self.resync_selected_rule_inputs(window, cx);
             }
             let label = self.workspace.group_label(&group_id);
@@ -1659,14 +1579,14 @@ impl SurgePilotApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(val) = self.workspace.delete_rule(rule_id) {
-            if self.editing_rule_id == Some(rule_id) {
-                self.editing_rule_id = None;
+            if self.routes.editing_rule_id == Some(rule_id) {
+                self.routes.editing_rule_id = None;
             }
-            if self.inspector_mode == Some(InspectorMode::EditRule(rule_id)) {
+            if self.routes.inspector_mode == Some(InspectorMode::EditRule(rule_id)) {
                 if let Some(next_rule) = self.workspace.rules.first().cloned() {
                     self.select_rule_for_inspector(next_rule.id, window, cx);
                 } else {
-                    self.inspector_mode = None;
+                    self.routes.inspector_mode = None;
                 }
             }
             self.stage_change(format!("移除 {val}"), cx);
@@ -1675,7 +1595,7 @@ impl SurgePilotApp {
 
     fn index_app_icons(&mut self) {
         let mut map = HashMap::new();
-        for app in &self.installed_apps {
+        for app in &self.apps_cache.installed {
             let Some(png) = &app.icon_png else {
                 continue;
             };
@@ -1700,13 +1620,13 @@ impl SurgePilotApp {
                 }
             }
         }
-        self.app_icons = map;
+        self.apps_cache.icons = map;
         self.rebuild_render_caches();
     }
 
     pub(super) fn resolve_app_icon(&self, raw: &str) -> Option<Arc<Image>> {
         for key in app_icon_lookup_keys(raw) {
-            if let Some(img) = self.app_icons.get(&key) {
+            if let Some(img) = self.apps_cache.icons.get(&key) {
                 return Some(img.clone());
             }
         }
@@ -1714,20 +1634,20 @@ impl SurgePilotApp {
     }
 
     pub(super) fn ensure_apps_scanned(&mut self, cx: &mut Context<Self>) {
-        if self.apps_loaded || self.apps_scanning {
+        if self.apps_cache.loaded || self.apps_cache.scanning {
             return;
         }
-        self.apps_scanning = true;
+        self.apps_cache.scanning = true;
         let task = cx
             .background_executor()
             .spawn(async move { discover_installed_apps() });
         cx.spawn(async move |this, cx| {
             let apps = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.installed_apps = apps;
+                app.apps_cache.installed = apps;
                 app.index_app_icons();
-                app.apps_loaded = true;
-                app.apps_scanning = false;
+                app.apps_cache.loaded = true;
+                app.apps_cache.scanning = false;
                 cx.notify();
             });
         })
@@ -1735,11 +1655,11 @@ impl SurgePilotApp {
     }
 
     pub(super) fn rescan_apps(&mut self, cx: &mut Context<Self>) {
-        if self.apps_scanning {
+        if self.apps_cache.scanning {
             return;
         }
-        self.apps_scanning = true;
-        self.apps_loaded = false;
+        self.apps_cache.scanning = true;
+        self.apps_cache.loaded = false;
         cx.notify();
         let task = cx
             .background_executor()
@@ -1747,15 +1667,15 @@ impl SurgePilotApp {
         cx.spawn(async move |this, cx| {
             let apps = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.installed_apps = apps;
+                app.apps_cache.installed = apps;
                 app.index_app_icons();
-                app.apps_loaded = true;
-                app.apps_scanning = false;
+                app.apps_cache.loaded = true;
+                app.apps_cache.scanning = false;
                 app.set_status(
                     format!(
                         "已扫描 {} 个本机 App（加载 {} 个图标）",
-                        app.installed_apps.len(),
-                        app.installed_apps
+                        app.apps_cache.installed.len(),
+                        app.apps_cache.installed
                             .iter()
                             .filter(|a| a.icon_png.is_some())
                             .count()
@@ -1831,7 +1751,7 @@ impl Render for SurgePilotApp {
                     window.focus(&h, cx);
                 } else {
                     this.switch_view(ActiveView::Routes, cx);
-                    let h = this.search_input.read(cx).focus_handle(cx);
+                    let h = this.routes.search_input.read(cx).focus_handle(cx);
                     window.focus(&h, cx);
                 }
             }))
@@ -1884,7 +1804,7 @@ impl Render for SurgePilotApp {
                 this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.group_source_modal.is_some() {
+                if this.groups.source_modal.is_some() {
                     this.close_group_source_modal(cx);
                     return;
                 }
@@ -1904,11 +1824,11 @@ impl Render for SurgePilotApp {
                     this.close_export_modal(cx);
                     return;
                 }
-                if this.bundles_open {
-                    this.bundles_open = false;
-                    this.selected_bundle_id = None;
-                } else if this.editing_rule_id.is_some() {
-                    this.editing_rule_id = None;
+                if this.routes.bundles_open {
+                    this.routes.bundles_open = false;
+                    this.routes.selected_bundle_id = None;
+                } else if this.routes.editing_rule_id.is_some() {
+                    this.routes.editing_rule_id = None;
                 } else if this.active_view == ActiveView::Dns && this.dns.drawer_open {
                     this.set_dns_drawer_open(false, cx);
                 } else if this.active_view == ActiveView::Subscriptions && this.subs.inspector_open
@@ -1931,7 +1851,7 @@ impl Render for SurgePilotApp {
                     } else {
                         window.focus(&this.focus_handle, cx);
                     }
-                } else if this.inspector_open {
+                } else if this.routes.inspector_open {
                     this.set_inspector_open(false, cx);
                 } else {
                     window.focus(&this.focus_handle, cx);

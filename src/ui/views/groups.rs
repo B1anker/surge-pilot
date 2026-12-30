@@ -43,7 +43,7 @@ impl SurgePilotApp {
         rule_bars.truncate(6);
 
         let policy_bars: Vec<GroupBarDatum> = self
-            .hourly_traffic
+            .traffic.hourly
             .as_ref()
             .map(|ht| {
                 let top = ht.top_policies_grouped(5);
@@ -175,7 +175,7 @@ impl SurgePilotApp {
                                                 .font_family(mono.clone())
                                                 .text_color(p.fg_muted)
                                                 .child(
-                                                    self.hourly_traffic
+                                                    self.traffic.hourly
                                                         .as_ref()
                                                         .map(|h| {
                                                             format!(
@@ -214,7 +214,7 @@ impl SurgePilotApp {
                                                     d.value_text, d.pct
                                                 ))
                                             })
-                                            .appear_key(self.telemetry_seq),
+                                            .appear_key(self.traffic.telemetry_seq),
                                     ),
                                 ),
                         )
@@ -237,12 +237,12 @@ impl SurgePilotApp {
                     .iter()
                     .filter(|r| r.enabled && r.group == g.id)
                     .count();
-                let is_expanded = self.expanded_group_nodes.as_deref() == Some(g.id.as_str());
-                let is_testing = self.testing_group_id.as_deref() == Some(g.id.as_str());
-                let latency_info = self.group_latency_results.get(&g.id).cloned();
+                let is_expanded = self.groups.expanded_nodes.as_deref() == Some(g.id.as_str());
+                let is_testing = self.groups.testing_id.as_deref() == Some(g.id.as_str());
+                let latency_info = self.groups.latency_results.get(&g.id).cloned();
                 let is_builtin = g.id == "DIRECT" || g.id == "REJECT";
                 let gcol = p.group_color(&g.id);
-                let today_bytes = self.hourly_traffic.as_ref().and_then(|ht| {
+                let today_bytes = self.traffic.hourly.as_ref().and_then(|ht| {
                     ht.policies
                         .iter()
                         .find(|pol| {
@@ -493,7 +493,7 @@ impl SurgePilotApp {
                                                 s.bg(gcol.opacity(0.16)).border_color(gcol)
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.filter_group_id = Some(gid_filter.clone());
+                                                this.routes.filter_group_id = Some(gid_filter.clone());
                                                 this.switch_view(ActiveView::Routes, cx);
                                             }))
                                             .child(format!("查看 {rule_count} 条规则")),
@@ -519,15 +519,15 @@ impl SurgePilotApp {
                                                     s.bg(p.surface_hover).text_color(p.fg)
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.expanded_group_nodes = if this
-                                                        .expanded_group_nodes
+                                                    this.groups.expanded_nodes = if this
+                                                        .groups.expanded_nodes
                                                         .as_deref()
                                                         == Some(gid_expand.as_str())
                                                     {
                                                         None
                                                     } else {
-                                                        this.group_expand_seq =
-                                                            this.group_expand_seq.wrapping_add(1);
+                                                        this.groups.expand_seq =
+                                                            this.groups.expand_seq.wrapping_add(1);
                                                         Some(gid_expand.clone())
                                                     };
                                                     cx.notify();
@@ -580,7 +580,7 @@ impl SurgePilotApp {
                         el.child(animated_panel(
                             SharedString::from(format!(
                                 "grp-drawer-{idx}-{}",
-                                self.group_expand_seq
+                                self.groups.expand_seq
                             )),
                             v_flex()
                                 .pt_3()
