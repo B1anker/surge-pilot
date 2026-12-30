@@ -592,18 +592,27 @@ pub fn test_single_policy_latency(policy_name: &str) -> Result<String, String> {
 }
 
 /// Reads non-local subscription proxies from local cached mihomo `proxy-providers` YAML files
-/// so users can clone and IP-pin any subscription node into `proxies:` on Windows.
+/// and inline subscription nodes in `config.yaml`'s `proxies:` section so users can clone
+/// and IP-pin any subscription node into `proxies:` on Windows.
 pub fn fetch_subscription_proxies(local_names: &[String]) -> Vec<super::proxies::SubscriptionProxyItem> {
     let s = load_settings();
-    let Ok(yaml_text) = fs::read_to_string(s.config_path()) else {
+    fetch_subscription_proxies_from(&s.config_path(), &s.config_dir_path(), local_names)
+}
+
+fn fetch_subscription_proxies_from(
+    config_path: &Path,
+    base_dir: &Path,
+    local_names: &[String],
+) -> Vec<super::proxies::SubscriptionProxyItem> {
+    let Ok(yaml_text) = fs::read_to_string(config_path) else {
         return Vec::new();
     };
     let providers = yaml::extract_providers(&yaml_text);
-    let base_dir = s.config_dir_path();
-    let mut seen: HashSet<String> = local_names
+    let local_set: HashSet<String> = local_names
         .iter()
         .map(|n| n.to_ascii_lowercase())
         .collect();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 
     for prov in providers.into_iter().filter(|p| p.is_proxy) {
@@ -619,7 +628,8 @@ pub fn fetch_subscription_proxies(local_names: &[String]) -> Vec<super::proxies:
             continue;
         };
         for node in yaml::parse_mihomo_local_proxies(&content) {
-            if seen.insert(node.name.to_ascii_lowercase()) {
+            let key = node.name.to_ascii_lowercase();
+            if !local_set.contains(&key) && seen.insert(key) {
                 out.push(super::proxies::SubscriptionProxyItem {
                     name: node.name,
                     protocol: node.protocol,
@@ -630,6 +640,26 @@ pub fn fetch_subscription_proxies(local_names: &[String]) -> Vec<super::proxies:
             }
         }
     }
+
+    // Also include inline domain-based subscription nodes written directly into `config.yaml`'s
+    // `proxies:` section (e.g. expanded Surge `#!include` subscriptions), while skipping pinned
+    // IP-based local relay nodes already listed in `local_names`.
+    for node in yaml::parse_mihomo_local_proxies(&yaml_text) {
+        let key = node.name.to_ascii_lowercase();
+        if local_set.contains(&key) && node.is_ip_server() {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(super::proxies::SubscriptionProxyItem {
+                name: node.name,
+                protocol: node.protocol,
+                server: node.server,
+                port: node.port,
+                params: node.params,
+            });
+        }
+    }
+
     out
 }
 
@@ -2285,5 +2315,82 @@ mod tests {
                 .and_then(|t| t.get(0..2))
                 .map(|h| Box::leak(format!("{h}:00").into_boxed_str()) as &str)
         });
+    }
+
+    #[test]
+    fn fetch_subscription_proxies_includes_inline_domain_nodes_and_skips_pinned_ips() {
+        let dir = std::env::temp_dir().join(format!(
+            "surge_pilot_sub_proxies_{}",
+            std::process::id()
+        ));
+        let providers_dir = dir.join("providers");
+        fs::create_dir_all(&providers_dir).unwrap();
+        let config_path = dir.join("config.yaml");
+        let provider_path = providers_dir.join("local-policy-0.yaml");
+
+        fs::write(
+            &provider_path,
+            r#"proxies:
+  - name: XFX01 香港-D1
+    type: ss
+    server: 74.52.12.92
+    port: 23816
+    cipher: aes-128-gcm
+    password: p1
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &config_path,
+            r#"proxies:
+  - name: DNS Relay US
+    type: ss
+    server: 183.134.24.58
+    port: 13301
+    cipher: aes-128-gcm
+    password: secret
+  - name: 🇺🇸 美国-家宽 05丨5x US
+    type: ss
+    server: pj3849wd27.ibytedapm.net
+    port: 13301
+    cipher: aes-128-gcm
+    password: secret
+  - name: XFX01 香港-D1
+    type: ss
+    server: duplicate.example.com
+    port: 23816
+    cipher: aes-128-gcm
+    password: p1
+proxy-providers:
+  小飞象:
+    type: file
+    path: ./providers/local-policy-0.yaml
+"#,
+        )
+        .unwrap();
+
+        let local_names = vec![
+            "DNS Relay US".to_string(),
+            "🇺🇸 美国-家宽 05丨5x US".to_string(),
+        ];
+        let items = fetch_subscription_proxies_from(&config_path, &dir, &local_names);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["XFX01 香港-D1", "🇺🇸 美国-家宽 05丨5x US"]);
+
+        let relay = super::super::proxies::LocalProxyNode {
+            name: "DNS Relay US".into(),
+            protocol: "ss".into(),
+            server: "183.134.24.58".into(),
+            port: 13301,
+            params: "cipher=aes-128-gcm, password=secret".into(),
+            line_index: 0,
+        };
+        let matched = super::super::proxies::match_local_proxy_source(&relay, &items)
+            .expect("should match inline 5x US node");
+        assert_eq!(matched.source_name, "🇺🇸 美国-家宽 05丨5x US");
+        assert_eq!(matched.rate_badge, Some(("5x".into(), true)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -113,7 +113,7 @@ pub fn match_local_proxy_source(
 
     let mut candidates: Vec<(&SubscriptionProxyItem, i32)> = Vec::new();
     for sub in subs {
-        if sub.port != local.port {
+        if sub.name.eq_ignore_ascii_case(&local.name) || sub.port != local.port {
             continue;
         }
         let sp_proto = normalize_proxy_protocol(&sub.protocol);
