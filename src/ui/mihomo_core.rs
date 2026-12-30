@@ -81,7 +81,7 @@ impl SurgePilotApp {
         self.mihomo_core_panel.error = None;
         self.import_panel.open = false;
         self.export_panel.open = false;
-        self.app_update_panel.open = false;
+        self.app_update_modal.update(cx, |m, cx| m.force_hide(cx));
         cx.notify();
 
         let config_dir = s.config_dir_path();

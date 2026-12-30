@@ -324,20 +324,20 @@ impl SurgePilotApp {
         self.busy = true;
         self.subs.replacing = true;
         cx.notify();
+        let services = Self::services(cx);
         let task = cx.background_executor().spawn(async move {
             let result = candidate.replace_subscription(&old, &new).map(|_| {
-                candidate.groups = crate::surge::get_live_policy_groups();
-                let list = fetch_external_resources_with_groups(
-                    &candidate.active_profile_name,
-                    &candidate.groups,
-                );
+                candidate.groups = services.routing.list_policy_groups();
+                let list = services
+                    .resources
+                    .fetch_resources(&candidate.active_profile_name, &candidate.groups);
                 let selected = list
                     .iter()
                     .find(|r| r.source_kind == ResourceSourceKind::Include && r.raw_source == new)
                     .map(|r| r.id.clone());
                 (list, selected)
             });
-            (candidate, result, list_backups())
+            (candidate, result, services.backups.list_backups())
         });
         cx.spawn(async move |this, cx| {
             let (candidate, result, backups) = task.await;
@@ -728,9 +728,10 @@ impl SurgePilotApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                let services = Self::services(cx);
                 app.busy = false;
                 app.subs.deferred_busy = false;
-                app.backups = list_backups();
+                app.backups = services.backups.list_backups();
                 app.backups_panel.invalidate_caches();
                 match result {
                     Ok(_) => {
@@ -742,7 +743,7 @@ impl SurgePilotApp {
                         }
                         app.subs.deferred_replacement = None;
                         app.subs.invalidate_preview();
-                        app.external_resources = fetch_external_resources_with_groups(
+                        app.external_resources = services.resources.fetch_resources(
                             &app.workspace.active_profile_name,
                             &app.workspace.groups,
                         );

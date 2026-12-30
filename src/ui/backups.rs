@@ -2,9 +2,8 @@ use super::style::{Palette, animated_panel, breathing_dot, card, color_dot, spin
 use super::*;
 use crate::surge::{
     BackupEntry, BackupInspection, BackupKind, DiffFileStatus, DiffLineKind,
-    create_surge_backup_with_note, delete_backup, diff_backup_against_live, format_bytes,
-    list_backups, now_unix_secs, open_in_editor, prune_old_auto_backups, read_backup_file_preview,
-    restore_backup_to_live, reveal_in_finder,
+    diff_backup_against_live, format_bytes, now_unix_secs, open_in_editor,
+    read_backup_file_preview, reveal_in_finder,
 };
 use std::path::PathBuf;
 
@@ -212,9 +211,10 @@ impl SurgePilotApp {
     }
 
     pub(super) fn create_backup_with_optional_note(&mut self, note: &str, cx: &mut Context<Self>) {
-        match create_surge_backup_with_note(note) {
+        let backups_port = Self::services(cx).backups;
+        match backups_port.create_backup(note) {
             Ok(name) => {
-                self.backups = list_backups();
+                self.backups = backups_port.list_backups();
                 self.backups_panel.invalidate_caches();
                 self.backups_panel.confirm_prune = false;
                 self.select_backup(name.clone(), cx);
@@ -283,9 +283,10 @@ impl SurgePilotApp {
         let Some(entry) = self.backups.iter().find(|b| b.name == name).cloned() else {
             return;
         };
-        match delete_backup(&entry) {
+        let backups_port = Self::services(cx).backups;
+        match backups_port.delete_backup(&entry) {
             Ok(()) => {
-                self.backups = list_backups();
+                self.backups = backups_port.list_backups();
                 self.backups_panel.confirm_delete = false;
                 self.backups_panel.confirm_restore = false;
                 self.backups_panel.invalidate_caches();
@@ -307,9 +308,10 @@ impl SurgePilotApp {
 
     fn prune_auto_backups_now(&mut self, cx: &mut Context<Self>) {
         self.backups_panel.confirm_prune = false;
-        match prune_old_auto_backups(PRUNE_KEEP_AUTO) {
+        let backups_port = Self::services(cx).backups;
+        match backups_port.prune_auto_backups(PRUNE_KEEP_AUTO) {
             Ok(removed) => {
-                self.backups = list_backups();
+                self.backups = backups_port.list_backups();
                 self.backups_panel.invalidate_caches();
                 if let Some(sel) = self.current_selected_backup().cloned() {
                     let profile = self.workspace.active_profile_name.clone();
@@ -340,9 +342,10 @@ impl SurgePilotApp {
 
         let profile = self.workspace.active_profile_name.clone();
         let entry_bg = entry.clone();
+        let backups_port = Self::services(cx).backups;
         let task = cx.background_executor().spawn(async move {
-            let res = restore_backup_to_live(&entry_bg, &profile);
-            let backups = list_backups();
+            let res = backups_port.restore_backup(&entry_bg, &profile);
+            let backups = backups_port.list_backups();
             let ws = if res.is_ok() {
                 Some(SurgeWorkspace::load())
             } else {

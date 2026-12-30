@@ -18,8 +18,7 @@ use crate::surge::{
     HourlyTrafficReport, OverrideRule, PolicyGroup, ProcessTrafficBreakdown, RecentTrafficSnapshot,
     RouteExplain, RuleType, RuleUsageStat, SERVICE_BUNDLES, SurgeWorkspace, TrafficStatDb,
     TrafficSummary, TrafficWindow, build_rule_hits_index, display_process_name,
-    fetch_external_resources_with_groups, format_bytes, format_rate, list_backups,
-    normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
+    format_bytes, format_rate, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
@@ -193,7 +192,7 @@ pub struct SurgePilotApp {
     export_panel: export::Panel,
     import_panel: export::ImportPanel,
     mihomo_core_panel: mihomo_core::MihomoCorePanel,
-    app_update_panel: app_update::AppUpdatePanel,
+    app_update_modal: Entity<app_update::AppUpdateModal>,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -308,6 +307,18 @@ impl SurgePilotApp {
         services.telemetry.ensure_recorder();
         sync_component_theme(false, Some(window), cx);
         let focus_handle = cx.focus_handle();
+        let app_update_modal = cx.new(app_update::AppUpdateModal::new);
+        let sub_update = cx.subscribe(
+            &app_update_modal,
+            |app: &mut SurgePilotApp, _, ev: &app_update::AppUpdateEvent, cx| match ev {
+                app_update::AppUpdateEvent::Status { message, is_error } => {
+                    app.set_status(message.clone(), *is_error, cx);
+                }
+                app_update::AppUpdateEvent::StateChanged => {
+                    cx.notify();
+                }
+            },
+        );
 
         let surge_cli_ready = services.routing.is_ready();
         let (
@@ -533,7 +544,7 @@ impl SurgePilotApp {
             export_panel: export::Panel::new(),
             import_panel: export::ImportPanel::new(),
             mihomo_core_panel: mihomo_core::MihomoCorePanel::new(window, cx),
-            app_update_panel: app_update::AppUpdatePanel::new(window, cx),
+            app_update_modal,
             saved: workspace.clone(),
             busy: false,
             workspace,
@@ -642,6 +653,7 @@ impl SurgePilotApp {
                 dns_sub,
                 subs_sub,
                 backups_sub,
+                sub_update,
             ],
         };
         app.rebuild_render_caches();
@@ -1210,9 +1222,10 @@ impl SurgePilotApp {
         self.status_is_error = false;
         cx.notify();
 
+        let backups_port = Self::services(cx).backups;
         let task = cx.background_executor().spawn(async move {
             let result = candidate.publish(&before);
-            (candidate, result, list_backups())
+            (candidate, result, backups_port.list_backups())
         });
         cx.spawn(async move |this, cx| {
             let (candidate, result, backups) = task.await;
@@ -1763,7 +1776,7 @@ impl SurgePilotApp {
 
 
 impl Render for SurgePilotApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_mode(self.is_dark);
 
         let body: AnyElement = match self.active_view {
@@ -1797,7 +1810,11 @@ impl Render for SurgePilotApp {
         let import_modal = self.render_import_modal(p, cx);
         let mihomo_core_modal = self.render_mihomo_core_modal(p, cx);
         let group_source_modal = self.render_group_source_modal(p, cx);
-        let app_update_modal = self.render_app_update_modal(window, p, cx);
+        let app_update_modal = self
+            .app_update_modal
+            .read(cx)
+            .is_open()
+            .then(|| self.app_update_modal.clone().into_any_element());
 
         h_flex()
             .key_context("SurgePilot")
@@ -1871,7 +1888,7 @@ impl Render for SurgePilotApp {
                     this.close_group_source_modal(cx);
                     return;
                 }
-                if this.app_update_panel.open {
+                if this.app_update_modal.read(cx).is_open() {
                     this.close_app_update_modal(cx);
                     return;
                 }

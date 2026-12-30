@@ -330,7 +330,9 @@ impl SurgePilotApp {
                                     )
                                     .child("导入配置"),
                             )
-                            .when(crate::surge::is_mihomo_backend(), |el| {
+                            .when(
+                                Self::services(cx).capabilities.supports_core_lifecycle,
+                                |el| {
                                 el.child(
                                     h_flex()
                                         .id("bk-open-mihomo-core-btn")

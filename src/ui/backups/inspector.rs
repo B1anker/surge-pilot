@@ -208,7 +208,7 @@ impl SurgePilotApp {
                                                         .text_xs()
                                                         .text_color(p.warning)
                                                         .whitespace_normal()
-                                                        .child(if crate::surge::is_mihomo_backend() {
+                                                        .child(if Self::services(cx).capabilities.is_mihomo {
                                                             "还原前会自动备份当前配置到 PreRestore 快照，并经 mihomo API 校验重载；重载失败会自动回滚。"
                                                         } else {
                                                             "还原前会自动备份当前配置到 PreRestore 快照，并经 surge-cli 校验重载；校验失败会自动回滚。"

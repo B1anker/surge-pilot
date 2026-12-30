@@ -83,7 +83,7 @@ impl SurgePilotApp {
                                                     div()
                                                         .text_size(px(11.))
                                                         .text_color(p.fg_muted)
-                                                        .child(if crate::surge::is_mihomo_backend() {
+                                                        .child(if Self::services(cx).capabilities.is_mihomo {
                                                             "将自动备份原配置并通过 mihomo API 校验重载"
                                                         } else {
                                                             "将自动备份原配置并通过 surge-cli 校验重载"

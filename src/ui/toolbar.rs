@@ -696,7 +696,9 @@ impl SurgePilotApp {
                                 )
                                 .child("导入配置"),
                         )
-                        .when(crate::surge::is_mihomo_backend(), |el| {
+                        .when(
+                            Self::services(cx).capabilities.supports_core_lifecycle,
+                            |el| {
                             el.child(
                                 h_flex()
                                     .id("tb-mihomo-core-btn")
@@ -725,10 +727,11 @@ impl SurgePilotApp {
                             )
                         })
                         .when(cfg!(target_os = "windows"), |el| {
-                            let has_update = self.app_update_panel.update_info.is_some();
-                            let checking = self.app_update_panel.checking;
+                            let modal = self.app_update_modal.read(cx);
+                            let has_update = modal.has_update();
+                            let checking = modal.is_checking();
                             let label = if has_update {
-                                format!("更新到 {}", self.app_update_panel.latest_tag)
+                                format!("更新到 {}", modal.latest_tag())
                             } else if checking {
                                 "检查中…".to_string()
                             } else {

@@ -1,25 +1,42 @@
 use super::style::{Palette, card, progress_circle, spinning_icon};
-use super::*;
+use super::{APP_VERSION, SurgePilotApp};
+use crate::core::AppServices;
 use crate::surge::desktop::{self, DownloadProgress, DownloadStage, UpdateInfo};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-pub(super) struct AppUpdatePanel {
-    pub open: bool,
-    pub checking: bool,
-    pub busy: bool,
-    pub has_checked: bool,
-    pub latest_tag: String,
-    pub update_info: Option<UpdateInfo>,
-    pub download_progress: Option<Arc<Mutex<DownloadProgress>>>,
-    pub staged_exe: Option<PathBuf>,
-    pub staged_version: String,
-    pub note: Option<String>,
-    pub error: Option<String>,
+#[derive(Clone, Debug)]
+pub(super) enum AppUpdateEvent {
+    Status { message: String, is_error: bool },
+    StateChanged,
 }
 
-impl AppUpdatePanel {
-    pub fn new(_window: &mut Window, _cx: &mut Context<SurgePilotApp>) -> Self {
+/// Self-contained GPUI Entity for in-app update checking, download progress, and restart.
+///
+/// Consumes `AppServices` via GPUI `Global` DI and emits `AppUpdateEvent` back to
+/// `SurgePilotApp` so 100ms download-ring ticks only re-render this modal.
+pub(super) struct AppUpdateModal {
+    open: bool,
+    checking: bool,
+    busy: bool,
+    has_checked: bool,
+    latest_tag: String,
+    update_info: Option<UpdateInfo>,
+    download_progress: Option<Arc<Mutex<DownloadProgress>>>,
+    staged_exe: Option<PathBuf>,
+    staged_version: String,
+    note: Option<String>,
+    error: Option<String>,
+}
+
+impl EventEmitter<AppUpdateEvent> for AppUpdateModal {}
+
+impl AppUpdateModal {
+    pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
             open: false,
             checking: false,
@@ -34,118 +51,140 @@ impl AppUpdatePanel {
             error: None,
         }
     }
-}
 
-impl SurgePilotApp {
-    pub(super) fn open_app_update_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.app_update_panel.open = true;
-        self.app_update_panel.error = None;
-        self.import_panel.open = false;
-        self.export_panel.open = false;
-        self.mihomo_core_panel.open = false;
-        self.group_source_modal = None;
-        if !self.app_update_panel.has_checked
-            && !self.app_update_panel.checking
-            && self.app_update_panel.update_info.is_none()
-        {
-            self.check_app_update(true, cx);
+    fn services(cx: &App) -> AppServices {
+        cx.try_global::<AppServices>()
+            .cloned()
+            .unwrap_or_else(AppServices::live)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn has_update(&self) -> bool {
+        self.update_info.is_some()
+    }
+
+    pub fn is_checking(&self) -> bool {
+        self.checking
+    }
+
+    pub fn latest_tag(&self) -> &str {
+        &self.latest_tag
+    }
+
+    pub fn open_modal(&mut self, cx: &mut Context<Self>) {
+        self.open = true;
+        self.error = None;
+        if !self.has_checked && !self.checking && self.update_info.is_none() {
+            self.check_update(true, cx);
         }
+        cx.emit(AppUpdateEvent::StateChanged);
         cx.notify();
     }
 
-    pub(super) fn close_app_update_modal(&mut self, cx: &mut Context<Self>) {
-        if self.app_update_panel.busy {
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
-        self.app_update_panel.open = false;
-        cx.notify();
+        if self.open {
+            self.open = false;
+            cx.emit(AppUpdateEvent::StateChanged);
+            cx.notify();
+        }
     }
 
-    fn close_app_update_modal_btn(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.close_app_update_modal(cx);
+    pub fn force_hide(&mut self, cx: &mut Context<Self>) {
+        if self.open && !self.busy {
+            self.open = false;
+            cx.notify();
+        }
     }
 
-    fn check_app_update_btn(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.check_app_update(true, cx);
+    fn close_modal_btn(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.close_modal(cx);
     }
 
-    pub(super) fn check_app_update(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.app_update_panel.checking {
+    fn check_update_btn(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.check_update(true, cx);
+    }
+
+    pub fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.checking {
             return;
         }
-        if !Self::services(cx).capabilities.supports_in_app_update {
+        let services = Self::services(cx);
+        if !services.capabilities.supports_in_app_update {
             if manual {
-                self.app_update_panel.note =
-                    Some("当前系统暂不支持应用内自动更新".to_string());
+                self.note = Some("当前系统暂不支持应用内自动更新".to_string());
             }
             cx.notify();
             return;
         }
-        self.app_update_panel.checking = true;
+        self.checking = true;
         if manual {
-            self.app_update_panel.error = None;
-            self.app_update_panel.note = None;
+            self.error = None;
+            self.note = None;
         }
+        cx.emit(AppUpdateEvent::StateChanged);
         cx.notify();
 
-        let updater = Self::services(cx).updater;
+        let updater = services.updater;
         let bg = cx.background_executor().clone();
         let task = bg.spawn(async move { updater.fetch_latest_release() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |app, cx| {
-                app.app_update_panel.checking = false;
-                app.app_update_panel.has_checked = true;
+            let _ = this.update(cx, |modal, cx| {
+                modal.checking = false;
+                modal.has_checked = true;
                 match res {
                     Ok(info) => {
-                        app.app_update_panel.latest_tag = info.tag.clone();
+                        modal.latest_tag = info.tag.clone();
                         if desktop::version_is_newer(&info.tag, APP_VERSION) {
-                            app.app_update_panel.staged_exe = None;
-                            app.app_update_panel.staged_version.clear();
-                            app.app_update_panel.note = None;
-                            app.app_update_panel.update_info = Some(info);
+                            modal.staged_exe = None;
+                            modal.staged_version.clear();
+                            modal.note = None;
+                            modal.update_info = Some(info);
                         } else {
-                            app.app_update_panel.update_info = None;
-                            app.app_update_panel.staged_exe = None;
-                            app.app_update_panel.staged_version.clear();
-                            app.app_update_panel.note = None;
+                            modal.update_info = None;
+                            modal.staged_exe = None;
+                            modal.staged_version.clear();
+                            modal.note = None;
                         }
                     }
                     Err(e) => {
                         if manual {
-                            app.app_update_panel.note = None;
-                            app.app_update_panel.error = Some(format!("检查更新失败：{e}"));
+                            modal.note = None;
+                            modal.error = Some(format!("检查更新失败：{e}"));
                         }
                     }
                 }
+                cx.emit(AppUpdateEvent::StateChanged);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub(super) fn download_staged_update(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.app_update_panel.busy {
+    fn download_staged_update(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
-        let Some(info) = self.app_update_panel.update_info.clone() else {
-            self.app_update_panel.error = Some("请先点击「检查更新」".into());
+        let Some(info) = self.update_info.clone() else {
+            self.error = Some("请先点击「检查更新」".into());
             cx.notify();
             return;
         };
-        self.app_update_panel.busy = true;
-        self.app_update_panel.error = None;
-        self.app_update_panel.note = None;
+        self.busy = true;
+        self.error = None;
+        self.note = None;
         let progress = Arc::new(Mutex::new(DownloadProgress {
             downloaded_bytes: 0,
             total_bytes: info.asset_size,
             stage: DownloadStage::Downloading,
         }));
-        self.app_update_panel.download_progress = Some(progress.clone());
+        self.download_progress = Some(progress.clone());
         cx.notify();
 
         let updater = Self::services(cx).updater;
@@ -160,10 +199,8 @@ impl SurgePilotApp {
             loop {
                 bg_poll.timer(Duration::from_millis(100)).await;
                 let keep_polling = this
-                    .update(cx, |app, cx| {
-                        if app.app_update_panel.busy
-                            && app.app_update_panel.download_progress.is_some()
-                        {
+                    .update(cx, |modal, cx| {
+                        if modal.busy && modal.download_progress.is_some() {
                             cx.notify();
                             true
                         } else {
@@ -179,23 +216,22 @@ impl SurgePilotApp {
         .detach();
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |app, cx| {
-                app.app_update_panel.busy = false;
-                app.app_update_panel.download_progress = None;
+            let _ = this.update(cx, |modal, cx| {
+                modal.busy = false;
+                modal.download_progress = None;
                 match res {
                     Ok(exe) => {
-                        let ver = app
-                            .app_update_panel
+                        let ver = modal
                             .update_info
                             .as_ref()
                             .map(|i| i.version.clone())
                             .unwrap_or_default();
-                        app.app_update_panel.staged_version = ver;
-                        app.app_update_panel.staged_exe = Some(exe);
-                        app.app_update_panel.note = None;
+                        modal.staged_version = ver;
+                        modal.staged_exe = Some(exe);
+                        modal.note = None;
                     }
                     Err(e) => {
-                        app.app_update_panel.error = Some(format!("下载更新包失败：{e}"));
+                        modal.error = Some(format!("下载更新包失败：{e}"));
                     }
                 }
                 cx.notify();
@@ -204,22 +240,18 @@ impl SurgePilotApp {
         .detach();
     }
 
-    pub(super) fn apply_staged_update_and_restart(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.app_update_panel.busy {
+    fn apply_staged_update_and_restart(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
-        let Some(staged) = self.app_update_panel.staged_exe.clone() else {
+        let Some(staged) = self.staged_exe.clone() else {
             return;
         };
-        let ver = self.app_update_panel.staged_version.clone();
+        let ver = self.staged_version.clone();
         let updater = Self::services(cx).updater;
         match updater.spawn_apply_update(&staged, &ver) {
             Ok(()) => {
-                self.app_update_panel.busy = true;
+                self.busy = true;
                 cx.notify();
                 cx.quit();
             }
@@ -228,20 +260,15 @@ impl SurgePilotApp {
                 st.pending_version.clear();
                 st.previous_version.clear();
                 desktop::write_update_state(&st);
-                self.app_update_panel.error = Some(e);
-                self.app_update_panel.note = None;
+                self.error = Some(e);
+                self.note = None;
                 cx.notify();
             }
         }
     }
 
-    pub(super) fn open_release_page(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_release_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let url = self
-            .app_update_panel
             .update_info
             .as_ref()
             .map(|i| i.html_url.clone())
@@ -249,16 +276,19 @@ impl SurgePilotApp {
             .unwrap_or_else(|| "https://github.com/B1anker/surge-pilot/releases".to_string());
         let updater = Self::services(cx).updater;
         if let Err(e) = updater.open_external_url(&url) {
-            self.app_update_panel.error = Some(e);
+            self.error = Some(e);
             cx.notify();
         }
     }
 
-    pub(super) fn startup_update_checks(&mut self, cx: &mut Context<Self>) {
+    pub fn run_startup_checks(&mut self, cx: &mut Context<Self>) {
         let services = Self::services(cx);
         if let Some(msg) = services.updater.take_post_update_notice() {
-            let is_err = msg.contains("未完成");
-            self.set_status(msg, is_err, cx);
+            let is_error = msg.contains("未完成");
+            cx.emit(AppUpdateEvent::Status {
+                message: msg,
+                is_error,
+            });
         }
         if services.capabilities.supports_in_app_update
             && std::env::var_os("GPUI_KIT_DRIVER").is_none()
@@ -267,23 +297,20 @@ impl SurgePilotApp {
                 .should_auto_check(desktop::now_unix(), 12 * 3600)
         {
             services.updater.mark_check_attempt(desktop::now_unix());
-            self.check_app_update(false, cx);
+            self.check_update(false, cx);
         }
     }
+}
 
-    pub(super) fn render_app_update_modal(
-        &mut self,
-        _window: &mut Window,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui_kit::AnyElement> {
-        if !self.app_update_panel.open {
-            return None;
+impl Render for AppUpdateModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
         }
 
-        let panel = &self.app_update_panel;
-        let busy = panel.busy;
-        let checking = panel.checking;
+        let p = Palette::for_mode(cx.theme().mode.is_dark());
+        let busy = self.busy;
+        let checking = self.checking;
 
         let pill = |bg: Hsla, fg: Hsla, text: String| {
             div()
@@ -367,25 +394,23 @@ impl SurgePilotApp {
             }
         };
 
-        // Card 2: Version update row (version + status badge + action buttons).
         let version_badge = if checking {
             pill(p.accent_soft, p.accent, "检查中…".to_string())
-        } else if panel.staged_exe.is_some() {
+        } else if self.staged_exe.is_some() {
             pill(p.success.opacity(0.12), p.success, "更新已就绪".to_string())
-        } else if panel.update_info.is_some() {
+        } else if self.update_info.is_some() {
             pill(
                 p.accent_soft,
                 p.accent,
                 format!(
                     "新版本 {}",
-                    panel
-                        .update_info
+                    self.update_info
                         .as_ref()
                         .map(|i| i.tag.clone())
                         .unwrap_or_default()
                 ),
             )
-        } else if panel.has_checked {
+        } else if self.has_checked {
             pill(p.success.opacity(0.12), p.success, "已是最新".to_string())
         } else {
             pill(p.surface_subtle, p.fg_muted, "未检查".to_string())
@@ -428,7 +453,7 @@ impl SurgePilotApp {
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .when(panel.update_info.is_some(), |el| {
+                            .when(self.update_info.is_some(), |el| {
                                 el.child(btn(
                                     "app-update-open-release",
                                     "详情".to_string(),
@@ -444,15 +469,15 @@ impl SurgePilotApp {
                                 false,
                                 !checking && !busy,
                                 false,
-                                Self::check_app_update_btn,
+                                Self::check_update_btn,
                             )),
                     ),
             )
-            .when(panel.staged_exe.is_some(), |el| {
+            .when(self.staged_exe.is_some(), |el| {
                 el.child(
                     h_flex().w_full().justify_end().child(btn(
                         "app-update-apply-restart",
-                        format!("重启更新到 v{}", panel.staged_version),
+                        format!("重启更新到 v{}", self.staged_version),
                         true,
                         !busy,
                         false,
@@ -460,9 +485,9 @@ impl SurgePilotApp {
                     )),
                 )
             })
-            .when(panel.staged_exe.is_none() && panel.update_info.is_some(), |el| {
+            .when(self.staged_exe.is_none() && self.update_info.is_some(), |el| {
                 if busy {
-                    let prog = panel
+                    let prog = self
                         .download_progress
                         .as_ref()
                         .and_then(|arc| arc.lock().ok().map(|g| g.clone()))
@@ -593,12 +618,12 @@ impl SurgePilotApp {
                             .rounded_md()
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.surface_hover))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_app_update_modal(cx)))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))
                             .child(Icon::new(IconName::Close).size(px(14.)).text_color(p.fg_muted)),
                     ),
             )
             .child(card2)
-            .when_some(panel.note.clone(), |el, note| {
+            .when_some(self.note.clone(), |el, note| {
                 el.child(
                     div()
                         .id("app-update-note")
@@ -613,7 +638,7 @@ impl SurgePilotApp {
                         .child(note),
                 )
             })
-            .when_some(panel.error.clone(), |el, err| {
+            .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
                         .id("app-update-error")
@@ -638,27 +663,74 @@ impl SurgePilotApp {
                     false,
                     !busy,
                     false,
-                    Self::close_app_update_modal_btn,
+                    Self::close_modal_btn,
                 )),
             );
 
-        Some(
-            div()
-                .id("app-update-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.close_app_update_modal(cx)),
-                )
-                .child(modal)
-                .into_any_element(),
-        )
+        div()
+            .id("app-update-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(hsla(0.0, 0.0, 0.0, if p.is_dark { 0.56 } else { 0.28 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_modal(cx)),
+            )
+            .child(modal)
+            .into_any_element()
+    }
+}
+
+impl SurgePilotApp {
+    pub(super) fn open_app_update_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.import_panel.open = false;
+        self.export_panel.open = false;
+        self.mihomo_core_panel.open = false;
+        self.group_source_modal = None;
+        self.app_update_modal.update(cx, |m, cx| m.open_modal(cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_app_update_modal(&mut self, cx: &mut Context<Self>) {
+        self.app_update_modal.update(cx, |m, cx| m.close_modal(cx));
+        cx.notify();
+    }
+
+    pub(super) fn startup_update_checks(&mut self, cx: &mut Context<Self>) {
+        self.app_update_modal
+            .update(cx, |m, cx| m.run_startup_checks(cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::surge::desktop::{DownloadProgress, DownloadStage};
+
+    #[test]
+    fn download_progress_fraction_tracks_bytes_and_post_download_stages() {
+        let mut prog = DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: 1000,
+            stage: DownloadStage::Downloading,
+        };
+        assert_eq!(prog.fraction(), 0.0);
+
+        prog.downloaded_bytes = 500;
+        assert!((prog.fraction() - 0.5).abs() < 0.001);
+
+        prog.downloaded_bytes = 1200;
+        assert_eq!(prog.fraction(), 1.0);
+
+        prog.downloaded_bytes = 0;
+        prog.stage = DownloadStage::Verifying;
+        assert_eq!(prog.fraction(), 1.0);
+
+        prog.stage = DownloadStage::Extracting;
+        assert_eq!(prog.fraction(), 1.0);
     }
 }

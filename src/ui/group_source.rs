@@ -1,7 +1,7 @@
 use super::style::{Palette, card, spinning_icon};
 use super::*;
 use crate::surge::group_source::GroupSourceTarget;
-use crate::surge::{list_backups, load_group_source_options};
+use crate::surge::load_group_source_options;
 
 impl SurgePilotApp {
     pub(super) fn open_group_source_modal(&mut self, group_id: String, cx: &mut Context<Self>) {
@@ -44,18 +44,19 @@ impl SurgePilotApp {
         self.status_is_error = false;
         cx.notify();
 
+        let services = Self::services(cx);
         let task = cx.background_executor().spawn(async move {
             let result = candidate.set_policy_group_source(&group_for_task, &target);
             let resources = if result.is_ok() {
-                candidate.groups = crate::surge::get_live_policy_groups();
-                Some(fetch_external_resources_with_groups(
+                candidate.groups = services.routing.list_policy_groups();
+                Some(services.resources.fetch_resources(
                     &candidate.active_profile_name,
                     &candidate.groups,
                 ))
             } else {
                 None
             };
-            (candidate, result, resources, list_backups())
+            (candidate, result, resources, services.backups.list_backups())
         });
 
         cx.spawn(async move |this, cx| {

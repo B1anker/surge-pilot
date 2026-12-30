@@ -4,8 +4,7 @@ use super::style::{
 };
 use super::*;
 use crate::surge::hosts::{
-    DnsDiagnosis, Edit, Entry, HostTreeItem, Hosts, diagnose_domain, group_host_entries,
-    normalize_diag_domain,
+    DnsDiagnosis, Edit, Entry, HostTreeItem, Hosts, group_host_entries, normalize_diag_domain,
 };
 use gpui_kit::component::chart::AreaChart;
 use std::collections::{BTreeSet, HashSet};
@@ -134,7 +133,7 @@ impl Panel {
             },
         );
 
-        let data = Hosts::load();
+        let data = SurgePilotApp::services(cx).hosts.load_hosts();
         let mut expanded_groups = HashSet::new();
         if let Ok(ref hosts) = data {
             let local_entries: Vec<Entry> = hosts
@@ -207,7 +206,7 @@ impl Panel {
     }
 
     pub(super) fn reload_from_disk(&mut self) {
-        self.data = Hosts::load();
+        self.data = crate::core::AppServices::live().hosts.load_hosts();
         self.staged = None;
         self.draft_history.clear();
         self.selected.clear();
@@ -595,9 +594,10 @@ impl SurgePilotApp {
         cx.notify();
 
         let q = clean.clone();
+        let hosts_port = Self::services(cx).hosts;
         let task = cx
             .background_executor()
-            .spawn(async move { diagnose_domain(&q, &entries) });
+            .spawn(async move { hosts_port.diagnose_domain(&q, &entries) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -763,9 +763,10 @@ impl SurgePilotApp {
         self.busy = true;
         self.dns.confirm = false;
         self.set_status("正在备份与校验 Host…", false, cx);
+        let backups_port = Self::services(cx).backups;
         let task = cx.background_executor().spawn(async move {
             let res = old.apply(text);
-            (old.text, res, list_backups())
+            (old.text, res, backups_port.list_backups())
         });
         cx.spawn(async move |this, cx| {
             let (before, res, backups) = task.await;

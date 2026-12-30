@@ -978,7 +978,7 @@ impl SurgePilotApp {
                                                 if app.busy {
                                                     return;
                                                 }
-                                                let next = Hosts::load();
+                                                let next = SurgePilotApp::services(cx).hosts.load_hosts();
                                                 if next.as_ref().ok().map(|v| &v.text)
                                                     != app.dns.data.as_ref().ok().map(|v| &v.text)
                                                 {

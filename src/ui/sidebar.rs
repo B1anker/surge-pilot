@@ -341,29 +341,38 @@ impl SurgePilotApp {
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 this.open_app_update_modal(window, cx);
                                                             }))
-                                                            .child(
+                                                            .child({
+                                                                let has_update = self
+                                                                    .app_update_modal
+                                                                    .read(cx)
+                                                                    .has_update();
                                                                 div()
                                                                     .text_size(px(10.))
-                                                                    .text_color(if self.app_update_panel.update_info.is_some() {
+                                                                    .text_color(if has_update {
                                                                         p.accent
                                                                     } else {
                                                                         p.fg_muted
                                                                     })
-                                                                    .child(if self.app_update_panel.update_info.is_some() {
+                                                                    .child(if has_update {
                                                                         format!("v{APP_VERSION} 可更新")
                                                                     } else {
                                                                         format!("v{APP_VERSION}")
-                                                                    }),
-                                                            )
-                                                            .when(self.app_update_panel.update_info.is_some(), |el| {
-                                                                el.child(
-                                                                    div()
-                                                                        .w(px(5.))
-                                                                        .h(px(5.))
-                                                                        .rounded_full()
-                                                                        .bg(p.accent),
-                                                                )
-                                                            }),
+                                                                    })
+                                                            })
+                                                            .when(
+                                                                self.app_update_modal
+                                                                    .read(cx)
+                                                                    .has_update(),
+                                                                |el| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .w(px(5.))
+                                                                            .h(px(5.))
+                                                                            .rounded_full()
+                                                                            .bg(p.accent),
+                                                                    )
+                                                                },
+                                                            ),
                                                     ),
                                             )
                                             .child(

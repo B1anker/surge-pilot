@@ -107,7 +107,7 @@ impl SurgePilotApp {
         self.import_panel.mihomo_done = None;
         self.import_panel.error = None;
         cx.notify();
-        let is_mihomo = crate::surge::is_mihomo_backend();
+        let is_mihomo = Self::services(cx).capabilities.is_mihomo;
         let prompt_text = if is_mihomo {
             "选择 Surge 导出包 (.zip)、Surge 配置 (.conf) 或 mihomo 配置 (.yaml)"
         } else {
@@ -226,9 +226,10 @@ impl SurgePilotApp {
         cx.notify();
 
         let bg = cx.background_executor().clone();
+        let backups_port = Self::services(cx).backups;
         let task = bg.spawn(async move {
             let res = import_bundle_to_live(&zip_path, &selected);
-            let backups = list_backups();
+            let backups = backups_port.list_backups();
             let ws = if res.is_ok() {
                 Some(SurgeWorkspace::load())
             } else {
@@ -333,9 +334,10 @@ impl SurgePilotApp {
         cx.notify();
 
         let bg = cx.background_executor().clone();
+        let backups_port = Self::services(cx).backups;
         let task = bg.spawn(async move {
             let res = apply_mihomo_import(&plan);
-            let backups = list_backups();
+            let backups = backups_port.list_backups();
             let ws = if res.is_ok() {
                 Some(SurgeWorkspace::load())
             } else {
@@ -1107,7 +1109,7 @@ impl SurgePilotApp {
             })
             .unwrap_or(0);
         let is_redacted = panel.plan.as_ref().is_some_and(|pl| pl.redacted);
-        let is_mihomo_view = crate::surge::is_mihomo_backend()
+        let is_mihomo_view = Self::services(cx).capabilities.is_mihomo
             || panel.mihomo_plan.is_some()
             || (panel.plan.is_none() && panel.error.as_deref().is_some_and(|e| e.contains("mihomo")));
         let can_import = !panel.loading

@@ -28,7 +28,6 @@ pub struct AppServices {
     pub routing: Arc<dyn RoutingPort>,
     pub telemetry: Arc<dyn TelemetryPort>,
     pub resources: Arc<dyn ResourcePort>,
-    #[allow(dead_code)]
     pub hosts: Arc<dyn HostPort>,
     pub backups: Arc<dyn BackupPort>,
     pub updater: Arc<dyn UpdaterPort>,
@@ -349,11 +348,35 @@ mod tests {
         }
     }
 
+    struct FakeBackups;
+    impl BackupPort for FakeBackups {
+        fn list_backups(&self) -> Vec<BackupEntry> {
+            vec![]
+        }
+        fn create_backup(&self, note: &str) -> Result<String, String> {
+            Ok(format!("Manual_{note}"))
+        }
+        fn restore_backup(
+            &self,
+            _backup: &BackupEntry,
+            _active_profile_name: &str,
+        ) -> Result<RestoreSummary, String> {
+            Err("not used".into())
+        }
+        fn delete_backup(&self, _backup: &BackupEntry) -> Result<(), String> {
+            Ok(())
+        }
+        fn prune_auto_backups(&self, _keep_latest: usize) -> Result<usize, String> {
+            Ok(3)
+        }
+    }
+
     #[test]
     fn services_support_mock_port_injection_without_cli_or_network() {
         let mut services = AppServices::live();
         services.routing = Arc::new(FakeRouting);
         services.telemetry = Arc::new(FakeTelemetry);
+        services.backups = Arc::new(FakeBackups);
         services.updater = Arc::new(FakeUpdater);
 
         let exp = services.routing.explain_domain("feishu.cn").unwrap();
@@ -362,6 +385,8 @@ mod tests {
             services.routing.test_group_latency("Proxy").unwrap(),
             "Proxy: 18 ms"
         );
+        assert_eq!(services.backups.create_backup("test").unwrap(), "Manual_test");
+        assert_eq!(services.backups.prune_auto_backups(10).unwrap(), 3);
 
         let release = services.updater.fetch_latest_release().unwrap();
         let prog = Arc::new(Mutex::new(DownloadProgress::default()));

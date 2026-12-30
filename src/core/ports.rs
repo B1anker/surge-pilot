@@ -39,7 +39,6 @@ impl EngineCapabilities {
 /// Live routing queries, policy groups, latency checks, and rule explanation.
 pub trait RoutingPort: Send + Sync {
     fn is_ready(&self) -> bool;
-    #[allow(dead_code)]
     fn list_policy_groups(&self) -> Vec<PolicyGroup>;
     fn test_group_latency(&self, group_name: &str) -> Result<String, String>;
     fn explain_domain(&self, domain: &str) -> Result<RouteExplain, String>;
@@ -71,14 +70,12 @@ pub trait ResourcePort: Send + Sync {
 }
 
 /// Local/remote Host overrides and live DNS diagnostics.
-#[allow(dead_code)]
 pub trait HostPort: Send + Sync {
     fn load_hosts(&self) -> Result<Hosts, String>;
     fn diagnose_domain(&self, raw: &str, entries: &[Entry]) -> Result<DnsDiagnosis, String>;
 }
 
 /// Managed profile backups and safe restore operations.
-#[allow(dead_code)]
 pub trait BackupPort: Send + Sync {
     fn list_backups(&self) -> Vec<BackupEntry>;
     fn create_backup(&self, note: &str) -> Result<String, String>;

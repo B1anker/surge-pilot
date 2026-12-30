@@ -9,8 +9,7 @@ mod traffic;
 pub use traffic::*;
 pub use backups::{
     BackupEntry, BackupInspection, BackupKind, DiffFileStatus, DiffLineKind,
-    create_surge_backup_with_note, delete_backup, diff_backup_against_live, list_backups,
-    prune_old_auto_backups, read_backup_file_preview, restore_backup_to_live,
+    diff_backup_against_live, read_backup_file_preview,
 };
 pub use mihomo::{backend_display_name, is_mihomo_backend};
 pub use export::{
@@ -21,8 +20,7 @@ pub use export::{
 pub use group_source::load_group_source_options;
 pub use resources::{
     ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
-    fetch_external_resources_with_groups, format_compact_count, format_masked_source_url,
-    load_resource_preview,
+    format_compact_count, format_masked_source_url, load_resource_preview,
     now_unix_secs, open_in_editor, reveal_in_finder,
 };
 use std::collections::HashMap;
