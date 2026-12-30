@@ -951,11 +951,6 @@ pub type TrafficDashboardBundle = (
     Vec<RuleUsageStat>,
 );
 
-/// Starts continuous background traffic sampling when on the mihomo backend.
-pub fn ensure_traffic_recorder() {
-    mihomo::ensure_traffic_recorder();
-}
-
 /// Fetches all live-traffic dashboard sections (one backend poll on mihomo).
 pub fn fetch_traffic_dashboard(include_usage: bool) -> TrafficDashboardBundle {
     if mihomo::is_mihomo_backend() {

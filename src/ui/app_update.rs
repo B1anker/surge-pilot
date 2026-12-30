@@ -73,7 +73,7 @@ impl SurgePilotApp {
         if self.app_update_panel.checking {
             return;
         }
-        if !cfg!(any(target_os = "windows", target_os = "macos")) {
+        if !Self::services(cx).capabilities.supports_in_app_update {
             if manual {
                 self.app_update_panel.note =
                     Some("当前系统暂不支持应用内自动更新".to_string());
@@ -88,8 +88,9 @@ impl SurgePilotApp {
         }
         cx.notify();
 
+        let updater = Self::services(cx).updater;
         let bg = cx.background_executor().clone();
-        let task = bg.spawn(async move { desktop::fetch_latest_release() });
+        let task = bg.spawn(async move { updater.fetch_latest_release() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -147,12 +148,13 @@ impl SurgePilotApp {
         self.app_update_panel.download_progress = Some(progress.clone());
         cx.notify();
 
+        let updater = Self::services(cx).updater;
         let bg = cx.background_executor().clone();
         let bg_poll = bg.clone();
         let progress_worker = progress.clone();
         let task = bg.spawn(async move {
             let root = crate::platform::support_dir().join("updates");
-            desktop::download_and_stage_with_progress(&info, &root, &progress_worker)
+            updater.download_and_stage(&info, &root, &progress_worker)
         });
         cx.spawn(async move |this, cx| {
             loop {
@@ -214,7 +216,8 @@ impl SurgePilotApp {
             return;
         };
         let ver = self.app_update_panel.staged_version.clone();
-        match desktop::spawn_apply_update(&staged, &ver) {
+        let updater = Self::services(cx).updater;
+        match updater.spawn_apply_update(&staged, &ver) {
             Ok(()) => {
                 self.app_update_panel.busy = true;
                 cx.notify();
@@ -244,25 +247,27 @@ impl SurgePilotApp {
             .map(|i| i.html_url.clone())
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| "https://github.com/B1anker/surge-pilot/releases".to_string());
-        if let Err(e) = desktop::open_external_url(&url) {
+        let updater = Self::services(cx).updater;
+        if let Err(e) = updater.open_external_url(&url) {
             self.app_update_panel.error = Some(e);
             cx.notify();
         }
     }
 
     pub(super) fn startup_update_checks(&mut self, cx: &mut Context<Self>) {
-        if let Some(msg) = desktop::take_post_update_notice() {
+        let services = Self::services(cx);
+        if let Some(msg) = services.updater.take_post_update_notice() {
             let is_err = msg.contains("未完成");
             self.set_status(msg, is_err, cx);
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if services.capabilities.supports_in_app_update
+            && std::env::var_os("GPUI_KIT_DRIVER").is_none()
+            && services
+                .updater
+                .should_auto_check(desktop::now_unix(), 12 * 3600)
         {
-            if std::env::var_os("GPUI_KIT_DRIVER").is_none()
-                && desktop::should_auto_check(desktop::now_unix(), 12 * 3600)
-            {
-                desktop::mark_update_check_attempt(desktop::now_unix());
-                self.check_app_update(false, cx);
-            }
+            services.updater.mark_check_attempt(desktop::now_unix());
+            self.check_app_update(false, cx);
         }
     }
 
@@ -539,12 +544,13 @@ impl SurgePilotApp {
                             ),
                     )
                 } else {
+                    let can_update = Self::services(cx).capabilities.supports_in_app_update;
                     el.child(
                         h_flex().w_full().justify_end().child(btn(
                             "app-update-download",
                             "下载更新".to_string(),
                             true,
-                            cfg!(any(target_os = "windows", target_os = "macos")),
+                            can_update,
                             false,
                             Self::download_staged_update,
                         )),

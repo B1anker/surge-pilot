@@ -23,7 +23,7 @@ pub use resources::{
     ExternalResource, ResourceContentPreview, ResourceSourceKind, ResourceSyncState,
     fetch_external_resources_with_groups, format_compact_count, format_masked_source_url,
     load_resource_preview,
-    now_unix_secs, open_in_editor, reveal_in_finder, update_external_resources,
+    now_unix_secs, open_in_editor, reveal_in_finder,
 };
 use std::collections::HashMap;
 use std::fs;

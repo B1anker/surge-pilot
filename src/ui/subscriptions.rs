@@ -243,8 +243,9 @@ impl SurgePilotApp {
         cx.notify();
         let profile = self.workspace.active_profile_name.clone();
         let groups = self.workspace.groups.clone();
+        let resources = Self::services(cx).resources;
         let task = cx.background_executor().spawn(async move {
-            let result = update_external_resources(resource.as_ref(), &profile, &groups);
+            let result = resources.update_resources(resource.as_ref(), &profile, &groups);
             (resource, result)
         });
         cx.spawn(async move |this, cx| {

@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod apps;
+mod core;
 mod platform;
 mod surge;
 mod ui;
@@ -170,6 +171,7 @@ fn main() {
     }
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
+        cx.set_global(core::AppServices::live());
         ui::bind_keys(cx);
         let workspace = surge::SurgeWorkspace::load();
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);

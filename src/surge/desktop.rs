@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::platform;
 #[cfg(target_os = "windows")]
-use crate::surge::mihomo::autostart::base64_utf16le;
-use crate::surge::mihomo::http::quiet_command;
+use crate::platform::base64_utf16le;
+use crate::platform::quiet_command;
 
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/B1anker/surge-pilot/releases/latest";

@@ -18,12 +18,8 @@ use crate::surge::{
     HourlyTrafficReport, OverrideRule, PolicyGroup, ProcessTrafficBreakdown, RecentTrafficSnapshot,
     RouteExplain, RuleType, RuleUsageStat, SERVICE_BUNDLES, SurgeWorkspace, TrafficStatDb,
     TrafficSummary, TrafficWindow, build_rule_hits_index, display_process_name,
-    ensure_traffic_recorder, explain_domain_via_cli, fetch_dns_latency,
-    fetch_external_resources_with_groups, fetch_hourly_traffic, fetch_live_traffic_snapshot,
-    fetch_process_host_breakdown, fetch_rule_usage, fetch_traffic_dashboard,
-    fetch_traffic_stat_db, fetch_traffic_summary, format_bytes, format_rate,
-    has_surge_cli, list_backups, normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
-    test_policy_group_latency, update_external_resources,
+    fetch_external_resources_with_groups, format_bytes, format_rate, list_backups,
+    normalize_input, rule_has_flag, rule_process_value, set_rule_flag,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
@@ -301,53 +297,50 @@ pub struct SurgePilotApp {
 }
 
 impl SurgePilotApp {
+    pub(super) fn services(cx: &App) -> crate::core::AppServices {
+        cx.try_global::<crate::core::AppServices>()
+            .cloned()
+            .unwrap_or_else(crate::core::AppServices::live)
+    }
+
     pub fn new(workspace: SurgeWorkspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        ensure_traffic_recorder();
+        let services = Self::services(cx);
+        services.telemetry.ensure_recorder();
         sync_component_theme(false, Some(window), cx);
         let focus_handle = cx.focus_handle();
 
-        let surge_cli_ready = has_surge_cli();
-        let recent_snapshot = if surge_cli_ready {
-            fetch_live_traffic_snapshot()
+        let surge_cli_ready = services.routing.is_ready();
+        let (
+            recent_snapshot,
+            traffic_summary,
+            traffic_stat_db,
+            process_breakdown,
+            hourly_traffic,
+            rule_usage,
+        ) = if surge_cli_ready {
+            services.telemetry.fetch_dashboard(true)
         } else {
-            RecentTrafficSnapshot::default()
+            (
+                RecentTrafficSnapshot::default(),
+                None,
+                TrafficStatDb::default(),
+                ProcessTrafficBreakdown::default(),
+                None,
+                Vec::new(),
+            )
         };
         let live_recent_window = recent_snapshot.time_span_label();
         let live_recent_req_count = recent_snapshot.request_count;
         let live_traffic = recent_snapshot.groups;
-        let traffic_summary = if surge_cli_ready {
-            fetch_traffic_summary()
-        } else {
-            None
-        };
-        let traffic_stat_db = if surge_cli_ready {
-            fetch_traffic_stat_db()
-        } else {
-            TrafficStatDb::default()
-        };
-        let process_breakdown = if surge_cli_ready {
-            fetch_process_host_breakdown()
-        } else {
-            ProcessTrafficBreakdown::default()
-        };
-        let hourly_traffic = if surge_cli_ready {
-            fetch_hourly_traffic()
-        } else {
-            None
-        };
         let dns_latency = if surge_cli_ready {
-            fetch_dns_latency()
+            services.telemetry.fetch_dns_latency()
         } else {
             None
         };
-        let rule_usage = if surge_cli_ready {
-            fetch_rule_usage()
-        } else {
-            Vec::new()
-        };
-        let external_resources =
-            fetch_external_resources_with_groups(&workspace.active_profile_name, &workspace.groups);
-        let backups = list_backups();
+        let external_resources = services
+            .resources
+            .fetch_resources(&workspace.active_profile_name, &workspace.groups);
+        let backups = services.backups.list_backups();
 
         let default_group = workspace
             .groups
@@ -1280,6 +1273,7 @@ impl SurgePilotApp {
             return;
         }
         self.diag_loading_query = Some(clean.clone());
+        let routing = Self::services(cx).routing;
         let timer = cx.background_executor().timer(Duration::from_millis(320));
         cx.spawn(async move |this, cx| {
             timer.await;
@@ -1292,7 +1286,7 @@ impl SurgePilotApp {
             let q_bg = clean.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { explain_domain_via_cli(&q_bg) })
+                .spawn(async move { routing.explain_domain(&q_bg) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.diag_seq != seq {
@@ -1323,8 +1317,9 @@ impl SurgePilotApp {
         if !silent {
             cx.notify();
         }
+        let telemetry = Self::services(cx).telemetry;
         let task = cx.background_executor().spawn(async move {
-            fetch_traffic_dashboard(!silent)
+            telemetry.fetch_dashboard(!silent)
         });
         cx.spawn(async move |this, cx| {
             let (snapshot, summary, stat_db, breakdown, hourly, usage) = task.await;
@@ -1371,9 +1366,10 @@ impl SurgePilotApp {
     }
 
     pub(super) fn refresh_dns_latency(&mut self, cx: &mut Context<Self>) {
+        let telemetry = Self::services(cx).telemetry;
         let task = cx
             .background_executor()
-            .spawn(async move { fetch_dns_latency() });
+            .spawn(async move { telemetry.fetch_dns_latency() });
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -1398,9 +1394,10 @@ impl SurgePilotApp {
         self.testing_group_id = Some(group_id.clone());
         cx.notify();
         let gid = group_id.clone();
+        let routing = Self::services(cx).routing;
         let task = cx
             .background_executor()
-            .spawn(async move { test_policy_group_latency(&gid) });
+            .spawn(async move { routing.test_group_latency(&gid) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -1432,9 +1429,10 @@ impl SurgePilotApp {
         self.diag_loading_query = Some(clean.clone());
         cx.notify();
         let q = clean.clone();
+        let routing = Self::services(cx).routing;
         let task = cx
             .background_executor()
-            .spawn(async move { explain_domain_via_cli(&q) });
+            .spawn(async move { routing.explain_domain(&q) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
