@@ -535,6 +535,9 @@ impl SurgePilotApp {
                 rule_usage,
                 telemetry_seq: 1,
                 live: live_traffic,
+                host_explains: HashMap::new(),
+                host_explains_inflight: HashSet::new(),
+                host_explain_epoch: 0,
             },
             saved: workspace.clone(),
             busy: false,
@@ -758,13 +761,98 @@ impl SurgePilotApp {
         cx.notify();
     }
 
-    pub(super) fn toggle_traffic_app_expand(&mut self, key: String, cx: &mut Context<Self>) {
+    pub(super) fn toggle_traffic_app_expand(
+        &mut self,
+        key: String,
+        hosts: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.traffic.expanded_apps.remove(&key).is_none() {
             self.traffic.expand_seq = self.traffic.expand_seq.wrapping_add(1);
-            self.traffic.expanded_apps
+            self.traffic
+                .expanded_apps
                 .insert(key, self.traffic.expand_seq);
+            self.explain_traffic_hosts(hosts, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn explain_traffic_hosts(&mut self, hosts: Vec<String>, cx: &mut Context<Self>) {
+        if !self.surge_cli_ready {
+            return;
+        }
+        let mut pending = Vec::new();
+        for raw in hosts {
+            let clean = normalize_input(&raw, RuleType::DomainSuffix).to_lowercase();
+            if clean.is_empty()
+                || !clean.contains('.')
+                || self.traffic.host_explains.contains_key(&clean)
+                || self.traffic.host_explains_inflight.contains(&clean)
+            {
+                continue;
+            }
+            self.traffic.host_explains_inflight.insert(clean.clone());
+            pending.push(clean);
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let epoch = self.traffic.host_explain_epoch;
+        let routing = Self::services(cx).routing;
+        let task = cx.background_executor().spawn(async move {
+            let mut results = Vec::with_capacity(pending.len());
+            for host in pending {
+                let res = routing.explain_domain(&host);
+                results.push((host, res));
+            }
+            results
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.traffic.host_explain_epoch != epoch {
+                    return;
+                }
+                for (host, res) in results {
+                    app.traffic.host_explains_inflight.remove(&host);
+                    if let Ok(info) = res {
+                        app.traffic.host_explains.insert(host, info);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn invalidate_traffic_host_explains(&mut self) {
+        self.traffic.host_explain_epoch = self.traffic.host_explain_epoch.wrapping_add(1);
+        self.traffic.host_explains.clear();
+        self.traffic.host_explains_inflight.clear();
+    }
+
+    pub(super) fn explain_expanded_traffic_hosts(&mut self, cx: &mut Context<Self>) {
+        if self.traffic.expanded_apps.is_empty() {
+            return;
+        }
+        let mut hosts = Vec::new();
+        for g in &self.traffic.live {
+            if self.traffic.expanded_apps.contains_key(&g.process) {
+                hosts.extend(g.hosts.iter().map(|h| h.host.clone()));
+            }
+        }
+        for g in self
+            .traffic
+            .process_breakdown
+            .today
+            .iter()
+            .chain(self.traffic.process_breakdown.month.iter())
+        {
+            if self.traffic.expanded_apps.contains_key(&g.process) {
+                hosts.extend(g.hosts.iter().map(|h| h.host.clone()));
+            }
+        }
+        self.explain_traffic_hosts(hosts, cx);
     }
 
     pub(super) fn toggle_live_auto_refresh(&mut self, cx: &mut Context<Self>) {
@@ -1157,6 +1245,8 @@ impl SurgePilotApp {
                     Ok(routes) => {
                         app.workspace = candidate;
                         app.saved = app.workspace.clone();
+                        app.invalidate_traffic_host_explains();
+                        app.explain_expanded_traffic_hosts(cx);
                         app.sync_floating_bar_state();
                         let detail = routes
                             .first()
@@ -1275,6 +1365,7 @@ impl SurgePilotApp {
                     app.traffic.rule_usage = usage;
                     app.rebuild_render_caches();
                 }
+                app.explain_expanded_traffic_hosts(cx);
                 if silent {
                     cx.notify();
                 } else {

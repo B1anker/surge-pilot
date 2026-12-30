@@ -13,9 +13,14 @@ impl SurgePilotApp {
             .groups
             .iter()
             .filter(|g| g.id != "REJECT" && g.id != "DNS Relay" && g.id != "DIRECT")
-            .take(4)
+            .take(5)
             .cloned()
             .collect();
+        if !quick_groups.iter().any(|g| g.id == "Proxy") {
+            if let Some(proxy) = self.workspace.groups.iter().find(|g| g.id == "Proxy") {
+                quick_groups.push(proxy.clone());
+            }
+        }
         if let Some(direct) = self.workspace.groups.iter().find(|g| g.id == "DIRECT") {
             quick_groups.push(direct.clone());
         }
@@ -2133,15 +2138,35 @@ impl SurgePilotApp {
                                         .workspace
                                         .find_active_override(&hs.host, RuleType::DomainSuffix)
                                         .cloned();
+                                    let host_key = hs.host.trim().to_ascii_lowercase();
+                                    let live_explain =
+                                        self.traffic.host_explains.get(&host_key).cloned();
+                                    let is_explaining = self
+                                        .traffic
+                                        .host_explains_inflight
+                                        .contains(&host_key);
+                                    let effective_policy = host_override
+                                        .as_ref()
+                                        .map(|r| r.group.as_str())
+                                        .or_else(|| {
+                                            live_explain
+                                                .as_ref()
+                                                .map(|e| e.policy_group.as_str())
+                                                .filter(|s| !s.is_empty())
+                                        })
+                                        .map(str::to_string);
                                     let host_for_click = hs.host.clone();
                                     let host_for_btn = hs.host.clone();
 
                                     let host_pills: Vec<_> = quick_groups
                                         .iter()
                                         .map(|g| {
-                                            let active = host_override
+                                            let is_override = host_override
                                                 .as_ref()
                                                 .is_some_and(|r| r.group == g.id);
+                                            let is_effective = !is_override
+                                                && effective_policy.as_deref()
+                                                    == Some(g.id.as_str());
                                             let h_val = hs.host.clone();
                                             let gid = g.id.clone();
                                             let app_n = display_name.clone();
@@ -2157,13 +2182,28 @@ impl SurgePilotApp {
                                                 .border_1()
                                                 .text_size(px(11.))
                                                 .cursor_pointer()
-                                                .when(active, |el| {
+                                                .when(is_override, |el| {
                                                     el.bg(gcol)
                                                         .border_color(gcol)
                                                         .text_color(p.accent_fg)
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                 })
-                                                .when(!active, |el| {
+                                                .when(is_effective, |el| {
+                                                    el.bg(gcol.opacity(if p.is_dark {
+                                                        0.20
+                                                    } else {
+                                                        0.12
+                                                    }))
+                                                    .border_color(gcol.opacity(0.65))
+                                                    .text_color(gcol)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .hover(move |s| {
+                                                        s.bg(gcol)
+                                                            .text_color(p.accent_fg)
+                                                            .border_color(gcol)
+                                                    })
+                                                })
+                                                .when(!is_override && !is_effective, |el| {
                                                     el.bg(p.surface)
                                                         .border_color(p.border)
                                                         .text_color(p.fg_muted)
@@ -2248,9 +2288,59 @@ impl SurgePilotApp {
                                                         }))
                                                         .child(hs.host.clone()),
                                                 )
-                                                .when_some(host_override, |el, r| {
+                                                .when_some(host_override.clone(), |el, r| {
                                                     let gcol = p.group_color(&r.group);
                                                     el.child(policy_badge(r.group, gcol, p))
+                                                })
+                                                .when(host_override.is_none(), |el| {
+                                                    if let Some(exp) = live_explain.as_ref().filter(|e| !e.policy_group.is_empty()) {
+                                                        let gcol = p.group_color(&exp.policy_group);
+                                                        let source_tag = if !exp.ruleset_name.is_empty() {
+                                                            exp.ruleset_name.clone()
+                                                        } else if exp.is_final_fallback() {
+                                                            "兜底".to_string()
+                                                        } else if exp.matched_rule.starts_with("GEOIP,") {
+                                                            "GEOIP".to_string()
+                                                        } else {
+                                                            "内置规则".to_string()
+                                                        };
+                                                        el.child(
+                                                            h_flex()
+                                                                .px_1p5()
+                                                                .py(px(1.5))
+                                                                .rounded_full()
+                                                                .bg(gcol.opacity(if p.is_dark { 0.14 } else { 0.08 }))
+                                                                .border_1()
+                                                                .border_color(gcol.opacity(0.32))
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .flex_shrink_0()
+                                                                .child(color_dot(gcol, px(5.)))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(gcol)
+                                                                        .child(exp.policy_group.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.))
+                                                                        .text_color(p.fg_muted)
+                                                                        .child(format!("· {source_tag}")),
+                                                                ),
+                                                        )
+                                                    } else if is_explaining {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(10.))
+                                                                .text_color(p.fg_muted)
+                                                                .flex_shrink_0()
+                                                                .child("检测中…"),
+                                                        )
+                                                    } else {
+                                                        el
+                                                    }
                                                 })
                                                 .child(
                                                     div()
@@ -2388,6 +2478,9 @@ impl SurgePilotApp {
                         .unwrap_or_else(|| "A".to_string());
                     let key_for_btn = app.process.clone();
                     let key_for_row = app.process.clone();
+                    let hosts_for_row: Vec<String> =
+                        app.hosts.iter().map(|h| h.host.clone()).collect();
+                    let hosts_for_btn = hosts_for_row.clone();
 
                     card(p)
                         .overflow_hidden()
@@ -2410,7 +2503,11 @@ impl SurgePilotApp {
                                 .hover(move |s| s.bg(p.surface_hover))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_traffic_app_expand(key_for_row.clone(), cx);
+                                    this.toggle_traffic_app_expand(
+                                        key_for_row.clone(),
+                                        hosts_for_row.clone(),
+                                        cx,
+                                    );
                                 }))
                                 .child(
                                     h_flex()
@@ -2451,6 +2548,7 @@ impl SurgePilotApp {
                                                     cx.stop_propagation();
                                                     this.toggle_traffic_app_expand(
                                                         key_for_btn.clone(),
+                                                        hosts_for_btn.clone(),
                                                         cx,
                                                     );
                                                 }))

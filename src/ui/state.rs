@@ -97,6 +97,9 @@ pub(super) struct TrafficState {
     pub rule_usage: Vec<RuleUsageStat>,
     pub telemetry_seq: u64,
     pub live: Vec<AppTrafficGroup>,
+    pub host_explains: HashMap<String, RouteExplain>,
+    pub host_explains_inflight: HashSet<String>,
+    pub host_explain_epoch: u64,
 }
 
 pub(super) struct RoutesState {
