@@ -1141,6 +1141,192 @@ fn check_updates(
     Ok(check)
 }
 
+const SURGE_INCLUDE_UA: &str = "Surge/3200 CFNetwork/1498.700.2 Darwin/23.6.0";
+const MAX_REMOTE_INCLUDE_BYTES: usize = 32 * 1024 * 1024;
+
+fn validate_remote_include_body(bytes: &[u8]) -> Result<&str, String> {
+    if bytes.is_empty() {
+        return Err("订阅服务器返回空内容（0 字节），链接可能已失效或过期，请点击「替换链接」".into());
+    }
+    if bytes.len() > MAX_REMOTE_INCLUDE_BYTES {
+        return Err("订阅文件体积异常，已拒绝覆盖".into());
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "订阅返回非 UTF-8 文本，链接可能已失效".to_string())?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("订阅服务器返回空内容，链接可能已失效或过期，请点击「替换链接」".into());
+    }
+    let head = trimmed
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<html") {
+        return Err(
+            "订阅返回的是网页（HTML）而非 Surge 配置，可能触发验证或链接已失效，请检查或「替换链接」"
+                .into(),
+        );
+    }
+    let has_surge_section = trimmed.lines().any(|l| {
+        let s = l.trim();
+        s.eq_ignore_ascii_case("[Proxy]")
+            || s.eq_ignore_ascii_case("[Proxy Group]")
+            || s.eq_ignore_ascii_case("[Rule]")
+            || s.eq_ignore_ascii_case("[General]")
+            || s.eq_ignore_ascii_case("[Host]")
+    });
+    if !has_surge_section {
+        return Err(
+            "订阅内容缺少有效的 Surge 配置段（如 [Proxy]），已保护原缓存不被覆盖，请检查或「替换链接」"
+                .into(),
+        );
+    }
+    Ok(text)
+}
+
+fn fetch_remote_include_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let parsed = url::Url::parse(url).map_err(|_| "订阅链接格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err("仅支持 http/https 远程订阅链接".into());
+    }
+    let out = crate::platform::quiet_command(crate::platform::curl_bin())
+        .args([
+            "-sS",
+            "-L",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-time",
+            "25",
+            "-A",
+            SURGE_INCLUDE_UA,
+            "-w",
+            "\n%{http_code}",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("调用 curl 下载订阅失败: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "下载订阅失败，请检查网络连接".into()
+        } else {
+            let masked = err.replace(url, &format_masked_source_url(url, true));
+            format!("下载订阅失败：{masked}")
+        });
+    }
+    let Some(nl) = out.stdout.iter().rposition(|&b| b == b'\n') else {
+        return Err("无法解析订阅服务器响应".into());
+    };
+    let status: u16 = String::from_utf8_lossy(&out.stdout[nl + 1..])
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "订阅服务器返回 HTTP {status}，链接可能已过期或被拦截，请检查或点击「替换链接」"
+        ));
+    }
+    Ok(out.stdout[..nl].to_vec())
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("缓存路径无效")?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("创建临时缓存文件失败: {e}"))?;
+    std::io::Write::write_all(&mut tmp, bytes).map_err(|e| format!("写入订阅缓存失败: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("落盘订阅缓存失败: {e}"))?;
+    tmp.persist(path)
+        .map_err(|e| format!("替换订阅缓存失败: {}", e.error))?;
+    Ok(())
+}
+
+/// Validates and writes new `#!include` cache bytes with automatic rollback if
+/// `check_and_reload` fails. Returns `Ok(true)` when content changed and reloaded,
+/// or `Ok(false)` when remote content matched the existing cache byte-for-byte.
+fn apply_remote_include_bytes_with(
+    cache_path: &Path,
+    new_bytes: &[u8],
+    check_and_reload: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    validate_remote_include_body(new_bytes)?;
+    let previous = fs::read(cache_path).ok();
+    if previous.as_deref() == Some(new_bytes) {
+        // Content unchanged; touch mtime by rewriting atomically only if needed or updating metadata.
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(cache_path)
+            .and_then(|f| f.set_modified(SystemTime::now()));
+        return Ok(false);
+    }
+    atomic_write_bytes(cache_path, new_bytes)?;
+    if let Err(err) = check_and_reload() {
+        match previous {
+            Some(old) => {
+                let _ = atomic_write_bytes(cache_path, &old);
+            }
+            None => {
+                let _ = fs::remove_file(cache_path);
+            }
+        }
+        return Err(format!("新订阅校验失败，已恢复原缓存：{err}"));
+    }
+    Ok(true)
+}
+
+fn update_remote_include_resource(
+    r: &ExternalResource,
+    profile: &str,
+    groups: &[PolicyGroup],
+) -> Result<ResourceUpdate, String> {
+    let bytes = fetch_remote_include_bytes(&r.raw_source)?;
+    let profiles_dir = surge_profiles_dir();
+    let hash = md5_hex(r.raw_source.as_bytes());
+    let cache_path = r
+        .local_file_path
+        .clone()
+        .unwrap_or_else(|| profiles_dir.join(".managed").join(format!("{hash}.conf")));
+    let profile_path = profiles_dir.join(format!("{profile}.conf"));
+    let changed = apply_remote_include_bytes_with(&cache_path, &bytes, || {
+        if profile_path.is_file() {
+            let check = Command::new(SURGE_CLI_PATH)
+                .args(["--check", &profile_path.to_string_lossy()])
+                .output()
+                .map_err(|e| e.to_string())?;
+            check_update_output(&check, &[r.raw_source.as_str()])?;
+        }
+        let reload = Command::new(SURGE_CLI_PATH)
+            .arg("reload")
+            .output()
+            .map_err(|e| e.to_string())?;
+        check_update_output(&reload, &[r.raw_source.as_str()])
+    })?;
+    let list = fetch_external_resources_with_groups(profile, groups);
+    let node_hint = list
+        .iter()
+        .find(|item| item.id == r.id)
+        .and_then(|item| item.item_count)
+        .map(|n| format!("（{n} 个节点）"))
+        .unwrap_or_default();
+    let message = if changed {
+        format!("已更新订阅 {}{node_hint}", r.title)
+    } else {
+        format!("订阅 {} 已是最新{node_hint}", r.title)
+    };
+    Ok(ResourceUpdate {
+        list,
+        issues: HashMap::new(),
+        message,
+    })
+}
+
 pub fn update_external_resources(
     resource: Option<&ExternalResource>,
     profile: &str,
@@ -1153,19 +1339,15 @@ pub fn update_external_resources(
         return Err("未找到 surge-cli".into());
     }
     if let Some(r) = resource.filter(|r| r.cli_key.is_none()) {
+        if !r.is_local {
+            return update_remote_include_resource(r, profile, groups);
+        }
         let output = Command::new(SURGE_CLI_PATH)
             .arg("reload")
             .output()
             .map_err(|e| e.to_string())?;
         check_update_output(&output, &[r.raw_source.as_str()])?;
         let list = fetch_external_resources_with_groups(profile, groups);
-        let current = list
-            .iter()
-            .find(|item| item.id == r.id)
-            .ok_or("重新加载后未找到该资源")?;
-        if !r.is_local && current.updated_at_ts <= r.updated_at_ts {
-            return Err("配置已重新加载，无法确认订阅已更新".into());
-        }
         return Ok(ResourceUpdate {
             list,
             issues: HashMap::new(),
@@ -1737,5 +1919,64 @@ mod tests {
             from_module: None,
         };
         assert!(load_resource_preview(&missing, true, 20).is_err());
+    }
+
+    #[test]
+    fn validates_remote_include_body_rejects_empty_and_html_and_accepts_surge_conf() {
+        let empty_err = validate_remote_include_body(b"").unwrap_err();
+        assert!(empty_err.contains("空内容"), "{empty_err}");
+
+        let html_err = validate_remote_include_body(b"<!DOCTYPE html><html><body>blocked</body></html>").unwrap_err();
+        assert!(html_err.contains("HTML"), "{html_err}");
+
+        let garbage_err = validate_remote_include_body(b"invalid token").unwrap_err();
+        assert!(garbage_err.contains("[Proxy]"), "{garbage_err}");
+
+        let ok = validate_remote_include_body(b"[Proxy]\nHK = ss, 1.2.3.4, 443\n").unwrap();
+        assert!(ok.contains("[Proxy]"));
+    }
+
+    #[test]
+    fn applies_remote_include_update_with_unchanged_skip_and_rollback_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".managed/abc.conf");
+        let v1 = b"[Proxy]\nHK-01 = ss, 1.2.3.4, 443\n";
+        let v2 = b"[Proxy]\nHK-01 = ss, 1.2.3.4, 443\nJP-01 = ss, 5.6.7.8, 443\n";
+
+        // First write applies and runs reload callback.
+        let mut reloads = 0;
+        let changed = apply_remote_include_bytes_with(&cache, v1, || {
+            reloads += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(reloads, 1);
+        assert_eq!(fs::read(&cache).unwrap(), v1);
+
+        // Identical content skips reload and returns Ok(false).
+        let changed_same = apply_remote_include_bytes_with(&cache, v1, || {
+            reloads += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!changed_same);
+        assert_eq!(reloads, 1);
+
+        // Validation failure rolls back to v1 cleanly.
+        let err = apply_remote_include_bytes_with(&cache, v2, || Err("syntax error".into()))
+            .unwrap_err();
+        assert!(err.contains("已恢复原缓存"), "{err}");
+        assert_eq!(fs::read(&cache).unwrap(), v1);
+
+        // Valid v2 updates cache and triggers reload.
+        let changed_v2 = apply_remote_include_bytes_with(&cache, v2, || {
+            reloads += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(changed_v2);
+        assert_eq!(reloads, 2);
+        assert_eq!(fs::read(&cache).unwrap(), v2);
     }
 }
