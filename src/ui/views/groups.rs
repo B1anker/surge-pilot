@@ -827,20 +827,33 @@ impl SurgePilotApp {
             .collect();
 
         // Generic Local Static Proxies ([Proxy] on Surge, `proxies:` on mihomo) management section
+        const LOCAL_PROXY_COLLAPSE_THRESHOLD: usize = 5;
+        const LOCAL_PROXY_PAGE_SIZE: usize = 36;
         let local_proxies_card: Option<AnyElement> = if !local_proxies.is_empty()
             || can_edit_local_proxies
         {
-            let rows: Vec<AnyElement> = local_proxies
-                .iter()
-                .enumerate()
-                .map(|(lp_idx, node)| {
-                    let is_testing_lp =
-                        self.groups.testing_policy.as_deref() == Some(node.name.as_str());
-                    let lp_latency = self.groups.policy_latency_results.get(&node.name).cloned();
-                    let source_match = matched_local_sources
-                        .get(&node.name.to_ascii_lowercase())
-                        .cloned();
-                    let name_test = node.name.clone();
+            let should_collapse_lp = local_proxies.len() > LOCAL_PROXY_COLLAPSE_THRESHOLD;
+            let lp_expanded = !should_collapse_lp || self.groups.local_proxies_expanded;
+            let lp_visible_limit = if !should_collapse_lp || self.groups.local_proxies_show_all {
+                local_proxies.len()
+            } else {
+                LOCAL_PROXY_PAGE_SIZE.min(local_proxies.len())
+            };
+            let lp_hidden_count = local_proxies.len().saturating_sub(lp_visible_limit);
+
+            let rows: Vec<AnyElement> = if lp_expanded {
+                local_proxies
+                    .iter()
+                    .take(lp_visible_limit)
+                    .enumerate()
+                    .map(|(lp_idx, node)| {
+                        let is_testing_lp =
+                            self.groups.testing_policy.as_deref() == Some(node.name.as_str());
+                        let lp_latency = self.groups.policy_latency_results.get(&node.name).cloned();
+                        let source_match = matched_local_sources
+                            .get(&node.name.to_ascii_lowercase())
+                            .cloned();
+                        let name_test = node.name.clone();
                     let name_edit = node.name.clone();
                     let masked = node.masked_params();
                     h_flex()
@@ -1044,7 +1057,10 @@ impl SurgePilotApp {
                         )
                         .into_any_element()
                 })
-                .collect();
+                .collect()
+            } else {
+                Vec::new()
+            };
 
             Some(
                 card(p)
@@ -1090,39 +1106,97 @@ impl SurgePilotApp {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(p.fg_muted)
-                                            .child(if is_mihomo {
-                                                "管理主配置 proxies: 中的手写静态节点（自建服务器、固定 IP 或 DNS 保底中继），支持从订阅节点一键更换出口并固化纯 IP"
+                                            .child(if should_collapse_lp && !lp_expanded {
+                                                if is_mihomo {
+                                                    format!(
+                                                        "主配置 proxies: 共 {} 个节点，已默认折叠（点击右侧展开查看或管理）",
+                                                        local_proxies.len()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "主配置 [Proxy] 共 {} 个节点，已默认折叠（点击右侧展开查看或管理）",
+                                                        local_proxies.len()
+                                                    )
+                                                }
+                                            } else if is_mihomo {
+                                                "管理主配置 proxies: 中的手写静态节点（自建服务器、固定 IP 或 DNS 保底中继），支持从订阅节点一键更换出口并固化纯 IP".to_string()
                                             } else {
-                                                "管理主配置 [Proxy] 中的手写静态节点（自建服务器、固定 IP 或 DNS 保底中继），支持从订阅节点一键更换出口并固化纯 IP"
+                                                "管理主配置 [Proxy] 中的手写静态节点（自建服务器、固定 IP 或 DNS 保底中继），支持从订阅节点一键更换出口并固化纯 IP".to_string()
                                             }),
                                     ),
                             )
-                            .when(can_edit_local_proxies, |el| {
-                                el.child(
-                                    h_flex()
-                                        .id("lp-add-new-btn")
-                                        .test_support()
-                                        .px_3()
-                                        .h_8()
-                                        .rounded_lg()
-                                        .bg(p.primary_bg())
-                                        .text_color(p.accent_fg)
-                                        .shadow(p.accent_shadows())
-                                        .items_center()
-                                        .gap_1()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(p.primary_bg_hover()))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_create_local_proxy_modal(window, cx);
-                                        }))
-                                        .child(Icon::new(IconName::Plus).size(px(12.)))
-                                        .child("新增节点"),
-                                )
-                            }),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .when(should_collapse_lp, |el| {
+                                        el.child(
+                                            h_flex()
+                                                .id("lp-toggle-expand-btn")
+                                                .test_support()
+                                                .px_3()
+                                                .h_8()
+                                                .rounded_lg()
+                                                .border_1()
+                                                .border_color(p.border_strong)
+                                                .bg(p.surface)
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .text_color(p.fg_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(p.surface_hover).text_color(p.fg)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.groups.local_proxies_expanded =
+                                                        !this.groups.local_proxies_expanded;
+                                                    if !this.groups.local_proxies_expanded {
+                                                        this.groups.local_proxies_show_all = false;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if lp_expanded {
+                                                    "收起".to_string()
+                                                } else {
+                                                    format!("展开 {} 节点", local_proxies.len())
+                                                })
+                                                .child(spring_chevron(
+                                                    "chev-local-proxies",
+                                                    lp_expanded,
+                                                    px(12.),
+                                                    p.fg_muted,
+                                                )),
+                                        )
+                                    })
+                                    .when(can_edit_local_proxies, |el| {
+                                        el.child(
+                                            h_flex()
+                                                .id("lp-add-new-btn")
+                                                .test_support()
+                                                .px_3()
+                                                .h_8()
+                                                .rounded_lg()
+                                                .bg(p.primary_bg())
+                                                .text_color(p.accent_fg)
+                                                .shadow(p.accent_shadows())
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(p.primary_bg_hover()))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_create_local_proxy_modal(window, cx);
+                                                }))
+                                                .child(Icon::new(IconName::Plus).size(px(12.)))
+                                                .child("新增节点"),
+                                        )
+                                    }),
+                            ),
                     )
-                    .when(rows.is_empty(), |el| {
+                    .when(local_proxies.is_empty(), |el| {
                         el.child(
                             div()
                                 .w_full()
@@ -1137,8 +1211,35 @@ impl SurgePilotApp {
                                 }),
                         )
                     })
-                    .when(!rows.is_empty(), |el| {
-                        el.child(v_flex().w_full().gap_2().children(rows))
+                    .when(lp_expanded && !rows.is_empty(), |el| {
+                        el.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .children(rows)
+                                .when(lp_hidden_count > 0, |v| {
+                                    v.child(
+                                        h_flex()
+                                            .id("lp-more-nodes-btn")
+                                            .test_support()
+                                            .pt_1()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(11.5))
+                                            .text_color(p.accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.groups.local_proxies_show_all = true;
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::Plus).size(px(11.)))
+                                            .child(format!(
+                                                "展开剩余 {lp_hidden_count} 个节点（共 {} 个）",
+                                                local_proxies.len()
+                                            )),
+                                    )
+                                }),
+                        )
                     })
                     .into_any_element(),
             )

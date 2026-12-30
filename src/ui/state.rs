@@ -195,6 +195,8 @@ pub(super) struct GroupsState {
     pub subscription_proxies: Vec<crate::surge::proxies::SubscriptionProxyItem>,
     pub subscription_proxies_loaded: bool,
     pub subscription_proxies_loading: bool,
+    pub local_proxies_expanded: bool,
+    pub local_proxies_show_all: bool,
 }
 
 impl Default for GroupsState {
@@ -214,6 +216,8 @@ impl Default for GroupsState {
             subscription_proxies: Vec::new(),
             subscription_proxies_loaded: false,
             subscription_proxies_loading: false,
+            local_proxies_expanded: false,
+            local_proxies_show_all: false,
         }
     }
 }
