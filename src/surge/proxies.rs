@@ -58,6 +58,126 @@ pub struct SubscriptionProxyItem {
     pub params: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalProxySourceMatch {
+    /// Matched subscription node display name (e.g. `🇺🇸 美国-纽约 01丨1x US`).
+    pub source_name: String,
+    /// Billing multiplier badge parsed from `source_name`, if present (`("1x", false)` / `("5x", true)`).
+    pub rate_badge: Option<(String, bool)>,
+}
+
+fn normalize_proxy_protocol(proto: &str) -> &str {
+    match proto.trim().to_ascii_lowercase().as_str() {
+        "shadowsocks" | "ss" => "ss",
+        "hysteria2" | "hy2" => "hysteria2",
+        "trojan" => "trojan",
+        "vmess" => "vmess",
+        "vless" => "vless",
+        "snell" => "snell",
+        "tuic" => "tuic",
+        "socks5" | "socks5-tls" => "socks5",
+        "https" => "https",
+        "http" => "http",
+        _ => "",
+    }
+}
+
+fn parse_param_kv_map(params: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for tok in split_surge_csv(params) {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        if !key.is_empty() && !val.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+/// Identifies which subscription node a local static proxy was cloned from (e.g. to show
+/// `🇺🇸 美国-纽约 01丨1x US` and its `1x`/`5x` multiplier next to `DNS Relay US`).
+pub fn match_local_proxy_source(
+    local: &LocalProxyNode,
+    subs: &[SubscriptionProxyItem],
+) -> Option<LocalProxySourceMatch> {
+    let lp_proto = normalize_proxy_protocol(&local.protocol);
+    let lp_raw_proto = local.protocol.trim().to_ascii_lowercase();
+    let lp_kv = parse_param_kv_map(&local.params);
+    let lp_pw = lp_kv.get("password");
+    let lp_uuid = lp_kv.get("uuid");
+    let lp_obfs_host = lp_kv.get("obfs-host");
+    let lp_sni = lp_kv.get("sni").or_else(|| lp_kv.get("servername"));
+
+    let mut candidates: Vec<(&SubscriptionProxyItem, i32)> = Vec::new();
+    for sub in subs {
+        if sub.port != local.port {
+            continue;
+        }
+        let sp_proto = normalize_proxy_protocol(&sub.protocol);
+        let proto_ok = if !lp_proto.is_empty() && !sp_proto.is_empty() {
+            lp_proto == sp_proto
+        } else {
+            lp_raw_proto == sub.protocol.trim().to_ascii_lowercase()
+        };
+        if !proto_ok {
+            continue;
+        }
+
+        let sp_kv = parse_param_kv_map(&sub.params);
+        let sp_pw = sp_kv.get("password");
+        let sp_uuid = sp_kv.get("uuid");
+        let sp_obfs_host = sp_kv.get("obfs-host");
+        let sp_sni = sp_kv.get("sni").or_else(|| sp_kv.get("servername"));
+
+        let mut score = 0i32;
+        if let (Some(a), Some(b)) = (lp_pw, sp_pw) {
+            if a != b {
+                continue;
+            }
+            score += 10;
+        }
+        if let (Some(a), Some(b)) = (lp_uuid, sp_uuid) {
+            if !a.eq_ignore_ascii_case(b) {
+                continue;
+            }
+            score += 10;
+        }
+        if let (Some(a), Some(b)) = (lp_obfs_host, sp_obfs_host) {
+            if !a.eq_ignore_ascii_case(b) {
+                continue;
+            }
+            score += 4;
+        }
+        if let (Some(a), Some(b)) = (lp_sni, sp_sni) {
+            if a.eq_ignore_ascii_case(b) {
+                score += 4;
+            }
+        }
+        if local.server.eq_ignore_ascii_case(&sub.server) {
+            score += 6;
+        }
+        candidates.push((sub, score));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    let (best, best_score) = candidates[0];
+    // Require credential/server match, or a unique (protocol, port) match when credential-free.
+    let cred_free = lp_pw.is_none() && lp_uuid.is_none();
+    if best_score < 6 && !(cred_free && candidates.len() == 1) {
+        return None;
+    }
+    Some(LocalProxySourceMatch {
+        source_name: best.name.clone(),
+        rate_badge: extract_rate_badge(&best.name),
+    })
+}
+
 impl SubscriptionProxyItem {
     pub fn rate_badge(&self) -> Option<(String, bool)> {
         extract_rate_badge(&self.name)
@@ -693,5 +813,44 @@ FINAL,Proxy
         assert!(masked.contains("private-key=***"));
         assert!(masked.contains("tls=true"));
         assert!(masked.contains("cipher=aes-128-gcm"));
+    }
+
+    #[test]
+    fn matches_local_proxy_to_subscription_source_and_rate_badge() {
+        let local = LocalProxyNode {
+            name: "DNS Relay US".into(),
+            protocol: "ss".into(),
+            server: "183.134.24.58".into(),
+            port: 13006,
+            params: "encrypt-method=aes-128-gcm, password=pw1, obfs=http, obfs-host=a.ms.com, udp-relay=true".into(),
+            line_index: 1,
+        };
+        let subs = vec![
+            SubscriptionProxyItem {
+                name: "🇺🇸 美国-圣何塞丨5x US".into(),
+                protocol: "ss".into(),
+                server: "entry.example.net".into(),
+                port: 13107,
+                params: "encrypt-method=aes-128-gcm, password=pw1, obfs=http, obfs-host=a.ms.com".into(),
+            },
+            SubscriptionProxyItem {
+                name: "🇺🇸 美国-纽约 01丨1x US".into(),
+                protocol: "ss".into(),
+                server: "entry.example.net".into(),
+                port: 13006,
+                params: "cipher=aes-128-gcm, password=pw1, obfs=http, obfs-host=a.ms.com, udp=true".into(),
+            },
+            SubscriptionProxyItem {
+                name: "Other Airport 13006".into(),
+                protocol: "ss".into(),
+                server: "other.example.net".into(),
+                port: 13006,
+                params: "cipher=aes-128-gcm, password=wrongpw".into(),
+            },
+        ];
+
+        let matched = match_local_proxy_source(&local, &subs).unwrap();
+        assert_eq!(matched.source_name, "🇺🇸 美国-纽约 01丨1x US");
+        assert_eq!(matched.rate_badge, Some(("1x".into(), false)));
     }
 }

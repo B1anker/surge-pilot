@@ -843,9 +843,43 @@ impl SurgePilotApp {
                     self.refresh_dns_latency(cx);
                 }
                 self.ensure_dns_initial_diagnosis(cx);
+            } else if view == ActiveView::Groups {
+                self.ensure_subscription_proxies_loaded(false, cx);
             }
             cx.notify();
         }
+    }
+
+    pub(super) fn ensure_subscription_proxies_loaded(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force
+            && (self.groups.subscription_proxies_loaded || self.groups.subscription_proxies_loading)
+        {
+            return;
+        }
+        self.groups.subscription_proxies_loading = true;
+        let local_names: Vec<String> = self
+            .workspace
+            .local_proxy_nodes()
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::surge::proxies::fetch_subscription_proxies(&local_names) });
+        cx.spawn(async move |this, cx| {
+            let items = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.groups.subscription_proxies = items;
+                app.groups.subscription_proxies_loaded = true;
+                app.groups.subscription_proxies_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn apply_traffic_preset(&mut self, w: TrafficWindow, cx: &mut Context<Self>) {

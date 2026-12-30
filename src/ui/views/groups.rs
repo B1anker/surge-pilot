@@ -231,6 +231,19 @@ impl SurgePilotApp {
             .iter()
             .map(|n| n.name.to_ascii_lowercase())
             .collect();
+        let matched_local_sources: std::collections::HashMap<
+            String,
+            crate::surge::proxies::LocalProxySourceMatch,
+        > = local_proxies
+            .iter()
+            .filter_map(|n| {
+                crate::surge::proxies::match_local_proxy_source(
+                    n,
+                    &self.groups.subscription_proxies,
+                )
+                .map(|m| (n.name.to_ascii_lowercase(), m))
+            })
+            .collect();
         let can_edit_local_proxies =
             !self.workspace.is_draft_mode && self.workspace.error.is_none();
 
@@ -294,7 +307,15 @@ impl SurgePilotApp {
                                 .is_some_and(|(sg, so)| sg == &g.id && so == opt);
                             let is_local_node =
                                 local_proxy_names.contains(&opt.to_ascii_lowercase());
+                            let local_source_match = if is_local_node {
+                                matched_local_sources.get(&opt.to_ascii_lowercase()).cloned()
+                            } else {
+                                None
+                            };
                             let rate_badge = crate::surge::proxies::extract_rate_badge(opt);
+                            let local_rate_badge = local_source_match
+                                .as_ref()
+                                .and_then(|m| m.rate_badge.clone());
                             let can_switch =
                                 is_select_group && !is_builtin && self.surge_cli_ready && !is_sel;
                             let can_promote = is_fallback_group
@@ -387,6 +408,20 @@ impl SurgePilotApp {
                                         el
                                     }
                                 })
+                                .when_some(local_rate_badge, |el, (lbl, high)| {
+                                    let col = if high { p.warning } else { p.success };
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(0.5))
+                                            .rounded_md()
+                                            .bg(col.opacity(if p.is_dark { 0.22 } else { 0.14 }))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(col)
+                                            .child(lbl),
+                                    )
+                                })
                                 .when(can_promote, |el| {
                                     el.child(
                                         div()
@@ -442,7 +477,7 @@ impl SurgePilotApp {
                                                     &opt_edit, window, cx,
                                                 );
                                             }))
-                                            .child("改 IP"),
+                                            .child("换出口"),
                                     )
                                 })
                         })
@@ -738,7 +773,7 @@ impl SurgePilotApp {
                         {
                             Some("点击任意节点即可实时切换该策略组出口；橙色标签为高倍率节点")
                         } else if is_fallback_group && can_edit_local_proxies {
-                            Some("Fallback 组按顺序自动容灾：可点「设为首选」调整优先级，或点「改 IP」修改本地静态节点")
+                            Some("Fallback 组按顺序自动容灾：可点「设为首选」调整优先级，或点「换出口」切换该节点底层出口 / 刷新 IP")
                         } else {
                             None
                         };
@@ -802,6 +837,9 @@ impl SurgePilotApp {
                     let is_testing_lp =
                         self.groups.testing_policy.as_deref() == Some(node.name.as_str());
                     let lp_latency = self.groups.policy_latency_results.get(&node.name).cloned();
+                    let source_match = matched_local_sources
+                        .get(&node.name.to_ascii_lowercase())
+                        .cloned();
                     let name_test = node.name.clone();
                     let name_edit = node.name.clone();
                     let masked = node.masked_params();
@@ -869,6 +907,45 @@ impl SurgePilotApp {
                                                 .text_color(p.fg_secondary)
                                                 .child(node.endpoint()),
                                         )
+                                        .when_some(source_match, |el, m| {
+                                            let badge = m.rate_badge;
+                                            let src_name = m.source_name;
+                                            el.child(
+                                                h_flex()
+                                                    .px_1p5()
+                                                    .py(px(0.5))
+                                                    .rounded_md()
+                                                    .bg(p.surface)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.fg_secondary)
+                                                            .child(format!("出口: {src_name}")),
+                                                    )
+                                                    .when_some(badge, |b, (lbl, high)| {
+                                                        let col =
+                                                            if high { p.warning } else { p.success };
+                                                        b.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded_sm()
+                                                                .bg(col.opacity(if p.is_dark {
+                                                                    0.22
+                                                                } else {
+                                                                    0.14
+                                                                }))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(col)
+                                                                .child(lbl),
+                                                        )
+                                                    }),
+                                            )
+                                        })
                                         .when_some(lp_latency, |el, lat| {
                                             let err = lat.starts_with("测速失败");
                                             let c = if err { p.danger } else { p.success };
@@ -961,7 +1038,7 @@ impl SurgePilotApp {
                                                     &name_edit, window, cx,
                                                 );
                                             }))
-                                            .child("编辑"),
+                                            .child("换出口 / 编辑"),
                                     )
                                 }),
                         )
@@ -1014,9 +1091,9 @@ impl SurgePilotApp {
                                             .text_size(px(11.5))
                                             .text_color(p.fg_muted)
                                             .child(if is_mihomo {
-                                                "管理主配置 proxies: 中的手写静态节点（自建服务器、固定 IP 或保底中继），支持从订阅节点一键克隆并固化纯 IP"
+                                                "管理主配置 proxies: 中的手写静态节点（自建服务器、固定 IP 或 DNS 保底中继），支持从订阅节点一键更换出口并固化纯 IP"
                                             } else {
-                                                "管理主配置 [Proxy] 中的手写静态节点（自建服务器、固定 IP 或保底中继），支持从订阅节点一键克隆并固化纯 IP"
+                                                "管理主配置 [Proxy] 中的手写静态节点（自建服务器、固定 IP 或 DNS 保底中继），支持从订阅节点一键更换出口并固化纯 IP"
                                             }),
                                     ),
                             )

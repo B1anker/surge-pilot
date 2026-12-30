@@ -5,8 +5,9 @@
 use super::components::{modal_backdrop, modal_card, notice_banner, status_pill};
 use super::style::{Palette, spinning_icon};
 use crate::surge::proxies::{
-    COMMON_PROTOCOLS, LocalProxyEdit, LocalProxyNode, SubscriptionProxyItem,
-    fetch_subscription_proxies, resolve_server_to_ipv4,
+    COMMON_PROTOCOLS, LocalProxyEdit, LocalProxyNode, LocalProxySourceMatch,
+    SubscriptionProxyItem, fetch_subscription_proxies, match_local_proxy_source,
+    resolve_server_to_ipv4,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -29,6 +30,8 @@ pub(super) enum LocalProxyEvent {
 pub(super) struct LocalProxyModal {
     open: bool,
     editing_old_name: Option<String>,
+    editing_node_snapshot: Option<LocalProxyNode>,
+    matched_source: Option<LocalProxySourceMatch>,
     original_masked_params: String,
     protocol: String,
     name_input: Entity<InputState>,
@@ -85,6 +88,8 @@ impl LocalProxyModal {
         Self {
             open: false,
             editing_old_name: None,
+            editing_node_snapshot: None,
+            matched_source: None,
             original_masked_params: String::new(),
             protocol: "ss".to_string(),
             name_input,
@@ -125,21 +130,28 @@ impl LocalProxyModal {
     pub fn open_create(
         &mut self,
         local_names: Vec<String>,
+        cached_subs: Vec<SubscriptionProxyItem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.open = true;
         self.editing_old_name = None;
+        self.editing_node_snapshot = None;
+        self.matched_source = None;
         self.original_masked_params.clear();
         self.protocol = "ss".to_string();
         self.edit_params_explicitly = true;
         self.cloned_params_override = None;
-        self.clone_open = false;
+        self.clone_open = true;
+        self.clone_pin_ip = false;
         self.confirm_delete = false;
         self.busy = false;
         self.resolving_ip = false;
         self.error = None;
         self.note = None;
+        if !cached_subs.is_empty() {
+            self.subscription_nodes = cached_subs;
+        }
 
         self.name_input.update(cx, |i, cx| i.set_value("", window, cx));
         self.server_input
@@ -158,21 +170,28 @@ impl LocalProxyModal {
         &mut self,
         node: &LocalProxyNode,
         local_names: Vec<String>,
+        cached_subs: Vec<SubscriptionProxyItem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.open = true;
         self.editing_old_name = Some(node.name.clone());
+        self.editing_node_snapshot = Some(node.clone());
         self.original_masked_params = node.masked_params();
         self.protocol = node.protocol.clone();
         self.edit_params_explicitly = false;
         self.cloned_params_override = None;
-        self.clone_open = false;
+        self.clone_open = true;
+        self.clone_pin_ip = !crate::surge::is_mihomo_backend() && node.is_ip_server();
         self.confirm_delete = false;
         self.busy = false;
         self.resolving_ip = false;
         self.error = None;
         self.note = None;
+        if !cached_subs.is_empty() {
+            self.subscription_nodes = cached_subs;
+        }
+        self.matched_source = match_local_proxy_source(node, &self.subscription_nodes);
 
         self.name_input
             .update(cx, |i, cx| i.set_value(node.name.clone(), window, cx));
@@ -210,6 +229,12 @@ impl LocalProxyModal {
             let _ = this.update(cx, |modal, cx| {
                 modal.clone_loading = false;
                 modal.subscription_nodes = nodes;
+                if let Some(ref snap) = modal.editing_node_snapshot {
+                    if modal.cloned_params_override.is_none() {
+                        modal.matched_source =
+                            match_local_proxy_source(snap, &modal.subscription_nodes);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -267,6 +292,10 @@ impl LocalProxyModal {
             .update(cx, |i, cx| i.set_value(item.params.clone(), window, cx));
         self.cloned_params_override = Some(item.params.clone());
         self.original_masked_params = crate::surge::proxies::mask_proxy_params(&item.params);
+        self.matched_source = Some(LocalProxySourceMatch {
+            source_name: item.name.clone(),
+            rate_badge: item.rate_badge(),
+        });
         if self.editing_old_name.is_none()
             && self.name_input.read(cx).value().trim().is_empty()
         {
@@ -443,6 +472,10 @@ impl Render for LocalProxyModal {
             Vec::new()
         };
 
+        let current_matched_name = self
+            .matched_source
+            .as_ref()
+            .map(|m| m.source_name.clone());
         let clone_section = v_flex()
             .w_full()
             .rounded_xl()
@@ -479,7 +512,11 @@ impl Render for LocalProxyModal {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.fg)
-                                    .child("从现有订阅节点克隆参数"),
+                                    .child(if is_edit {
+                                        "从订阅节点更换出口"
+                                    } else {
+                                        "从订阅节点一键克隆"
+                                    }),
                             )
                             .child(
                                 div()
@@ -502,6 +539,45 @@ impl Render for LocalProxyModal {
                         .text_color(p.fg_muted),
                     ),
             )
+            .when_some(self.matched_source.clone(), |el, m| {
+                let badge = m.rate_badge;
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .bg(p.surface)
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.fg_muted)
+                                .child("当前对应出口："),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.fg)
+                                .truncate()
+                                .child(m.source_name),
+                        )
+                        .when_some(badge, |b, (lbl, high)| {
+                            b.child(status_pill(
+                                if high {
+                                    p.warning.opacity(0.16)
+                                } else {
+                                    p.success.opacity(0.12)
+                                },
+                                if high { p.warning } else { p.success },
+                                lbl,
+                            ))
+                        }),
+                )
+            })
             .when(self.clone_open, |el| {
                 let pin_ip = self.clone_pin_ip;
                 el.child(
@@ -542,7 +618,7 @@ impl Render for LocalProxyModal {
                                     h_flex()
                                         .id("lp-clone-pin-ip")
                                         .test_support()
-                                        .px_2()
+                                        .px_2p5()
                                         .h(px(30.))
                                         .rounded_lg()
                                         .border_1()
@@ -581,14 +657,33 @@ impl Render for LocalProxyModal {
                                                 } else {
                                                     p.fg_secondary
                                                 })
-                                                .child("固化为纯 IP"),
+                                                .child(if pin_ip {
+                                                    "固化为纯 IP"
+                                                } else {
+                                                    "保留原域名"
+                                                }),
                                         ),
                                 ),
                         )
                         .child(
                             div()
+                                .text_size(px(10.5))
+                                .text_color(p.fg_muted)
+                                .whitespace_normal()
+                                .child({
+                                    let is_mihomo = crate::surge::is_mihomo_backend();
+                                    match (is_mihomo, pin_ip) {
+                                        (true, true) => "已开启固化纯 IP：点选节点时会解析成数字 IP 写死；mihomo 已配置直连节点 DNS，通常建议切回「保留原域名」以自动跟随 IP 变化",
+                                        (true, false) => "保留原域名写入：机场换入口 IP 时自动跟随（mihomo 通过直连 proxy-server-nameserver 解析，不会产生 DNS 死循环）",
+                                        (false, true) => "已开启固化纯 IP：点选节点时会把域名解析成数字 IP 写入配置（Surge 的 DNS Relay 推荐开启，防止 DoH 解析死循环）",
+                                        (false, false) => "保留原域名写入：机场换入口 IP 时自动跟随（普通节点推荐；若是 Surge DNS Relay 请确认已配直连 Host 或开启固化纯 IP）",
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
                                 .w_full()
-                                .max_h(px(148.))
+                                .max_h(px(128.))
                                 .overflow_y_scrollbar()
                                 .child(
                                     v_flex()
@@ -610,6 +705,9 @@ impl Render for LocalProxyModal {
                                                 let proto_lbl = item.protocol.to_ascii_uppercase();
                                                 let port_lbl = format!(":{}", item.port);
                                                 let name_lbl = item.name.clone();
+                                                let is_current_src = current_matched_name
+                                                    .as_deref()
+                                                    .is_some_and(|cur| cur == item.name);
                                                 h_flex()
                                                     .id(SharedString::from(format!(
                                                         "lp-clone-item-{idx}"
@@ -619,9 +717,17 @@ impl Render for LocalProxyModal {
                                                     .px_2p5()
                                                     .py_1p5()
                                                     .rounded_lg()
-                                                    .bg(p.surface)
+                                                    .bg(if is_current_src {
+                                                        p.success.opacity(0.08)
+                                                    } else {
+                                                        p.surface
+                                                    })
                                                     .border_1()
-                                                    .border_color(p.border)
+                                                    .border_color(if is_current_src {
+                                                        p.success.opacity(0.45)
+                                                    } else {
+                                                        p.border
+                                                    })
                                                     .items_center()
                                                     .justify_between()
                                                     .gap_2()
@@ -652,6 +758,13 @@ impl Render for LocalProxyModal {
                                                                     .truncate()
                                                                     .child(name_lbl),
                                                             )
+                                                            .when(is_current_src, |el| {
+                                                                el.child(status_pill(
+                                                                    p.success.opacity(0.14),
+                                                                    p.success,
+                                                                    "当前",
+                                                                ))
+                                                            })
                                                             .when_some(
                                                                 badge,
                                                                 |el, (lbl, high)| {
@@ -1128,8 +1241,9 @@ impl super::SurgePilotApp {
             .into_iter()
             .map(|n| n.name)
             .collect();
+        let cached = self.groups.subscription_proxies.clone();
         self.local_proxy_modal
-            .update(cx, |m, cx| m.open_create(local_names, window, cx));
+            .update(cx, |m, cx| m.open_create(local_names, cached, window, cx));
         cx.notify();
     }
 
@@ -1153,8 +1267,10 @@ impl super::SurgePilotApp {
             return;
         };
         let local_names: Vec<String> = nodes.into_iter().map(|n| n.name).collect();
-        self.local_proxy_modal
-            .update(cx, |m, cx| m.open_edit(&node, local_names, window, cx));
+        let cached = self.groups.subscription_proxies.clone();
+        self.local_proxy_modal.update(cx, |m, cx| {
+            m.open_edit(&node, local_names, cached, window, cx)
+        });
         cx.notify();
     }
 
@@ -1211,6 +1327,7 @@ impl super::SurgePilotApp {
                         app.workspace.sync_subscription_baseline(&candidate);
                         app.saved.sync_subscription_baseline(&candidate);
                         app.saved.groups = candidate.groups.clone();
+                        app.ensure_subscription_proxies_loaded(true, cx);
                         app.local_proxy_modal.update(cx, |m, cx| {
                             m.set_busy(false, cx);
                             m.close(cx);
@@ -1274,6 +1391,7 @@ impl super::SurgePilotApp {
                         app.workspace.sync_subscription_baseline(&candidate);
                         app.saved.sync_subscription_baseline(&candidate);
                         app.saved.groups = candidate.groups.clone();
+                        app.ensure_subscription_proxies_loaded(true, cx);
                         app.local_proxy_modal.update(cx, |m, cx| {
                             m.set_busy(false, cx);
                             m.close(cx);

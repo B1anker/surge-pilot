@@ -192,6 +192,9 @@ pub(super) struct GroupsState {
     pub testing_policy: Option<String>,
     pub policy_latency_results: HashMap<String, String>,
     pub local_proxy_applying: bool,
+    pub subscription_proxies: Vec<crate::surge::proxies::SubscriptionProxyItem>,
+    pub subscription_proxies_loaded: bool,
+    pub subscription_proxies_loading: bool,
 }
 
 impl Default for GroupsState {
@@ -208,6 +211,9 @@ impl Default for GroupsState {
             testing_policy: None,
             policy_latency_results: HashMap::new(),
             local_proxy_applying: false,
+            subscription_proxies: Vec::new(),
+            subscription_proxies_loaded: false,
+            subscription_proxies_loading: false,
         }
     }
 }
