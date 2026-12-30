@@ -1,5 +1,6 @@
 mod app_update;
 mod backups;
+mod capture;
 mod dns;
 mod export;
 mod group_source;
@@ -61,6 +62,7 @@ actions!(
         SwitchView6,
         SwitchView7,
         SwitchView8,
+        SwitchView9,
         CheckUpdates,
     ]
 );
@@ -119,6 +121,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-6", SwitchView6, Some("SurgePilot")),
         KeyBinding::new("cmd-7", SwitchView7, Some("SurgePilot")),
         KeyBinding::new("cmd-8", SwitchView8, Some("SurgePilot")),
+        KeyBinding::new("cmd-9", SwitchView9, Some("SurgePilot")),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -141,6 +144,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-6", SwitchView6, Some("SurgePilot")),
         KeyBinding::new("ctrl-7", SwitchView7, Some("SurgePilot")),
         KeyBinding::new("ctrl-8", SwitchView8, Some("SurgePilot")),
+        KeyBinding::new("ctrl-9", SwitchView9, Some("SurgePilot")),
     ]);
 }
 
@@ -148,6 +152,7 @@ pub fn bind_keys(cx: &mut App) {
 pub(super) enum ActiveView {
     Routes,
     LiveTraffic,
+    TrafficCapture,
     Dns,
     Groups,
     Diagnostics,
@@ -201,6 +206,7 @@ pub struct SurgePilotApp {
     groups: state::GroupsState,
     apps_cache: state::AppsCache,
     traffic: state::TrafficState,
+    capture: state::CaptureState,
     workspace: SurgeWorkspace,
     saved: SurgeWorkspace,
     busy: bool,
@@ -320,6 +326,20 @@ impl SurgePilotApp {
             InputState::new(window, cx).placeholder("匹配值：域名、关键词、进程名或 App 路径")
         });
         let edit_note_input = cx.new(|cx| InputState::new(window, cx).placeholder("备注（可选）"));
+        let capture_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入网址自动用浏览器打开（如 https://figma.com），或留空直接录当前浏览器")
+        });
+        let capture_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选主域或子域…"));
+        let capture_note_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("备注（如：来自捕获: figma.com）"));
+        let capture_exit_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索订阅名或策略组…"));
+        let capture_custom_group_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入新建策略组名"));
+        let capture_app_picker_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索本机 App 或进程名…"));
 
         let initial_rule = workspace.rules.first().cloned();
         let (inspector_open, inspector_mode, edit_type, edit_group, edit_flags) =
@@ -461,6 +481,91 @@ impl SurgePilotApp {
             },
         );
 
+        let sub_cap_url = cx.subscribe_in(
+            &capture_url_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.start_traffic_capture(false, window, cx);
+                }
+            },
+        );
+        let sub_cap_search = cx.subscribe_in(
+            &capture_search_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_cap_note = cx.subscribe_in(
+            &capture_note_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_cap_exit_search = cx.subscribe_in(
+            &capture_exit_search_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_cap_custom_grp = cx.subscribe_in(
+            &capture_custom_group_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_cap_app_search = cx.subscribe_in(
+            &capture_app_picker_search,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+
+        let initial_sub_opts = crate::surge::capture::build_subscription_exit_options(
+            &external_resources,
+            &workspace.groups,
+            true,
+        );
+        let (default_cap_exit, default_cap_tab) = if let Some(first_sub) = initial_sub_opts.first()
+        {
+            let initial_name = first_sub
+                .existing_group
+                .clone()
+                .unwrap_or_else(|| first_sub.suggested_group_name.clone());
+            capture_custom_group_input
+                .update(cx, |inp, cx| inp.set_value(initial_name, window, cx));
+            (
+                state::CaptureExitSelection::Subscription {
+                    resource_id: first_sub.resource_id.clone(),
+                    pinned_node: None,
+                },
+                state::ExitPickerTab::Subscription,
+            )
+        } else {
+            (
+                state::CaptureExitSelection::Group(default_group.clone()),
+                state::ExitPickerTab::Group,
+            )
+        };
+
         let (dns, dns_sub) = dns::Panel::new(window, cx);
         let (subs, subs_sub) = subscriptions::Panel::new(&external_resources, window, cx);
         let (backups_panel, backups_sub) =
@@ -557,11 +662,23 @@ impl SurgePilotApp {
                 host_explains_inflight: HashSet::new(),
                 host_explain_epoch: 0,
             },
+            capture: state::CaptureState::new(
+                capture_url_input,
+                capture_search_input,
+                capture_note_input,
+                capture_exit_search_input,
+                capture_custom_group_input,
+                capture_app_picker_search,
+                default_cap_exit,
+                default_cap_tab,
+            ),
             saved: workspace.clone(),
             busy: false,
             workspace,
             active_view: if std::env::args().any(|s| s == "--hosts") {
                 ActiveView::Dns
+            } else if std::env::args().any(|s| s == "--capture") {
+                ActiveView::TrafficCapture
             } else if std::env::args().any(|s| s == "--subscriptions") {
                 ActiveView::Subscriptions
             } else if std::env::args().any(|s| s == "--backups") {
@@ -596,6 +713,12 @@ impl SurgePilotApp {
                 backups_sub,
                 sub_update,
                 sub_local_proxy,
+                sub_cap_url,
+                sub_cap_search,
+                sub_cap_note,
+                sub_cap_exit_search,
+                sub_cap_custom_grp,
+                sub_cap_app_search,
             ],
         };
         app.rebuild_render_caches();
@@ -1812,6 +1935,7 @@ impl Render for SurgePilotApp {
         let body: AnyElement = match self.active_view {
             ActiveView::Routes => self.render_routes_view(cx).into_any_element(),
             ActiveView::LiveTraffic => self.render_live_traffic_view(cx).into_any_element(),
+            ActiveView::TrafficCapture => self.render_capture_view(cx).into_any_element(),
             ActiveView::Dns => self.render_dns(cx).into_any_element(),
             ActiveView::Groups => self.render_groups_view(cx).into_any_element(),
             ActiveView::Diagnostics => self.render_diagnostics_view(cx).into_any_element(),
@@ -1857,6 +1981,13 @@ impl Render for SurgePilotApp {
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.active_view == ActiveView::Dns {
                     let h = this.dns.query.read(cx).focus_handle(cx);
+                    window.focus(&h, cx);
+                } else if this.active_view == ActiveView::TrafficCapture {
+                    let h = if this.capture.phase == state::CapturePhase::Done {
+                        this.capture.search_input.read(cx).focus_handle(cx)
+                    } else {
+                        this.capture.url_input.read(cx).focus_handle(cx)
+                    };
                     window.focus(&h, cx);
                 } else if this.active_view == ActiveView::Subscriptions {
                     let h = this.subs.query.read(cx).focus_handle(cx);
@@ -1943,6 +2074,19 @@ impl Render for SurgePilotApp {
                     this.close_export_modal(cx);
                     return;
                 }
+                if this.active_view == ActiveView::TrafficCapture
+                    && (this.capture.exit_popover_open
+                        || this.capture.preview_open
+                        || this.capture.browser_menu_open
+                        || this.capture.app_picker_open)
+                {
+                    this.capture.exit_popover_open = false;
+                    this.capture.preview_open = false;
+                    this.capture.browser_menu_open = false;
+                    this.capture.app_picker_open = false;
+                    cx.notify();
+                    return;
+                }
                 if this.routes.bundles_open {
                     this.routes.bundles_open = false;
                     this.routes.selected_bundle_id = None;
@@ -1984,21 +2128,24 @@ impl Render for SurgePilotApp {
                 this.switch_view(ActiveView::LiveTraffic, cx);
             }))
             .on_action(cx.listener(|this, _: &SwitchView3, _, cx| {
-                this.switch_view(ActiveView::Dns, cx);
+                this.switch_view(ActiveView::TrafficCapture, cx);
             }))
             .on_action(cx.listener(|this, _: &SwitchView4, _, cx| {
-                this.switch_view(ActiveView::Groups, cx);
+                this.switch_view(ActiveView::Dns, cx);
             }))
             .on_action(cx.listener(|this, _: &SwitchView5, _, cx| {
-                this.switch_view(ActiveView::Diagnostics, cx);
+                this.switch_view(ActiveView::Groups, cx);
             }))
             .on_action(cx.listener(|this, _: &SwitchView6, _, cx| {
-                this.switch_view(ActiveView::Subscriptions, cx);
+                this.switch_view(ActiveView::Diagnostics, cx);
             }))
             .on_action(cx.listener(|this, _: &SwitchView7, _, cx| {
-                this.switch_view(ActiveView::ChangesAndBackups, cx);
+                this.switch_view(ActiveView::Subscriptions, cx);
             }))
             .on_action(cx.listener(|this, _: &SwitchView8, _, cx| {
+                this.switch_view(ActiveView::ChangesAndBackups, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchView9, _, cx| {
                 this.switch_view(ActiveView::FinalConfig, cx);
             }))
             .size_full()

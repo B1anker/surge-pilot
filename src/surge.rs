@@ -1,4 +1,5 @@
 pub mod backups;
+pub mod capture;
 pub mod desktop;
 pub mod export;
 pub mod group_source;
@@ -1021,6 +1022,81 @@ impl SurgeWorkspace {
         for (rt, val) in bundle.rules {
             self.upsert_rule_no_history(val, *rt, group, bundle.name);
         }
+    }
+
+    /// Upserts a batch of `(rule_type, value, extra_flags)` entries with a single undo history entry.
+    pub fn upsert_batch_with_options(
+        &mut self,
+        items: &[(RuleType, String, String)],
+        group: &str,
+        note: &str,
+    ) -> Result<usize, String> {
+        let group = group.trim();
+        if group.is_empty() || group.contains([',', '#', '\n', '\r']) {
+            return Err("请选择有效的目标策略组".into());
+        }
+        let note = note.trim();
+        if note.contains(['\n', '\r']) {
+            return Err("备注不能换行".into());
+        }
+        let mut prepared = Vec::with_capacity(items.len());
+        for (rt, raw, extra_flags) in items {
+            let clean = normalize_input(raw, *rt);
+            if clean.is_empty() {
+                continue;
+            }
+            if extra_flags.contains(['\n', '\r', '#']) {
+                return Err("参数格式无效".into());
+            }
+            let flags = extra_flags
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            prepared.push((*rt, clean, flags));
+        }
+        if prepared.is_empty() {
+            return Err("请至少选择一条有效规则".into());
+        }
+        self.push_history();
+        for (rt, clean, flags) in &prepared {
+            if let Some(existing) = self.rules.iter_mut().find(|r| {
+                r.rule_type == *rt && r.value.trim_matches('"').eq_ignore_ascii_case(clean)
+            }) {
+                existing.group = group.to_string();
+                existing.enabled = true;
+                existing.extra_flags = flags.clone();
+                if !note.is_empty() {
+                    existing.note = note.to_string();
+                }
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                let position = self.insertion_index(clean, *rt);
+                self.rules.insert(
+                    position,
+                    OverrideRule {
+                        id,
+                        rule_type: *rt,
+                        value: clean.clone(),
+                        group: group.to_string(),
+                        extra_flags: flags.clone(),
+                        enabled: true,
+                        note: if note.is_empty() {
+                            if rt.is_app() {
+                                "流量捕获 · App 分流".to_string()
+                            } else {
+                                "流量捕获 · 域名分流".to_string()
+                            }
+                        } else {
+                            note.to_string()
+                        },
+                    },
+                );
+            }
+        }
+        Ok(prepared.len())
     }
 
     pub fn move_rule(&mut self, rule_id: u64, target_group: &str) -> Option<String> {

@@ -191,6 +191,80 @@ pub fn replaced_group_source(
     Ok(next)
 }
 
+/// Appends a new `select` policy group bound to `target` at the end of `[Proxy Group]`,
+/// preserving all existing bytes, comments, and line endings.
+pub fn added_select_group_for_source(
+    profile_text: &str,
+    group_name: &str,
+    target: &GroupSourceTarget,
+) -> Result<String, String> {
+    if profile_text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("#!MANAGED-CONFIG")
+    {
+        return Err("托管配置不可直接修改".into());
+    }
+    if group_name.trim().is_empty()
+        || group_name.trim() != group_name
+        || group_name.contains(['=', ',', '[', ']', '#', '\r', '\n'])
+    {
+        return Err("策略组名称无效（不能包含 = , # [ ] 或首尾空格）".into());
+    }
+    if find_group_span(profile_text, group_name)?.is_some() {
+        return Err(format!("已存在同名策略组「{group_name}」"));
+    }
+    let rhs = render_group_source_rhs(target)?;
+    let eol = if profile_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut in_proxy_group = false;
+    let mut found_section = false;
+    let mut insert_offset = None;
+    let mut last_non_empty_end = None;
+    let mut offset = 0usize;
+
+    for raw in profile_text.split_inclusive('\n') {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_proxy_group {
+                insert_offset = Some(last_non_empty_end.unwrap_or(offset));
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case("[Proxy Group]") {
+                in_proxy_group = true;
+                found_section = true;
+                last_non_empty_end = Some(offset + raw.len());
+            }
+        } else if in_proxy_group && !trimmed.is_empty() {
+            if let Some((lhs, _)) = strip_inline_comment(trimmed).0.split_once('=') {
+                if lhs.trim().eq_ignore_ascii_case(group_name) {
+                    return Err(format!("已存在同名策略组「{group_name}」"));
+                }
+            }
+            last_non_empty_end = Some(offset + raw.len());
+        }
+        offset += raw.len();
+    }
+
+    if !found_section {
+        return Err("主配置中未找到 [Proxy Group] 段".into());
+    }
+    let pos = insert_offset.unwrap_or_else(|| last_non_empty_end.unwrap_or(profile_text.len()));
+    let needs_leading_eol = pos > 0 && !profile_text[..pos].ends_with('\n');
+    let line = if needs_leading_eol {
+        format!("{eol}{group_name} = {rhs}{eol}")
+    } else {
+        format!("{group_name} = {rhs}{eol}")
+    };
+    let mut next = profile_text.to_string();
+    next.insert_str(pos, &line);
+    Ok(next)
+}
+
 /// Builds the deduplicated subscription source options for a policy group.
 pub fn group_source_options(
     resources: &[ExternalResource],

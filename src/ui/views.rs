@@ -9,6 +9,7 @@ use gpui_kit::component::{
     plot::shape::BarAlignment,
 };
 
+mod capture;
 mod diagnostics;
 mod groups;
 mod traffic;

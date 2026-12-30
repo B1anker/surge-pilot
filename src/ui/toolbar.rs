@@ -1,3 +1,5 @@
+use super::capture::format_capture_duration;
+use super::state::CapturePhase;
 use super::style::*;
 use super::*;
 
@@ -16,6 +18,7 @@ impl SurgePilotApp {
         let (crumb_parent, crumb_current) = match self.active_view {
             ActiveView::Routes => ("路由", "个人分流规则"),
             ActiveView::LiveTraffic => ("网络", "实时流量"),
+            ActiveView::TrafficCapture => ("网络", "流量捕获"),
             ActiveView::Dns => ("网络", "DNS 与 Host"),
             ActiveView::Groups => ("策略", "策略组与测速"),
             ActiveView::Diagnostics => ("诊断", "路由命中查询"),
@@ -328,6 +331,37 @@ impl SurgePilotApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.fg)
                             .child(crumb_current),
+                    )
+                    .when(
+                        self.capture.phase == CapturePhase::Recording
+                            && self.active_view != ActiveView::TrafficCapture,
+                        |el| {
+                            let elapsed = format_capture_duration(self.capture.elapsed_secs);
+                            el.child(
+                                h_flex()
+                                    .id("tb-capture-return-pill")
+                                    .test_support()
+                                    .ml_2()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(p.danger.opacity(if p.is_dark { 0.18 } else { 0.10 }))
+                                    .border_1()
+                                    .border_color(p.danger.opacity(0.40))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.danger.opacity(0.22)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.switch_view(ActiveView::TrafficCapture, cx);
+                                    }))
+                                    .child(breathing_dot("tb-cap-dot", px(6.), p.danger))
+                                    .child(format!("后台捕获中 {elapsed} · 返回")),
+                            )
+                        },
                     ),
             )
             // Centered Pill Search

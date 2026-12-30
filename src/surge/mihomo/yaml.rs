@@ -1051,6 +1051,85 @@ pub fn edit_mihomo_hosts(
     Ok(out)
 }
 
+fn quote_yaml_scalar(raw: &str) -> String {
+    if raw.contains([':', '#', '\'', '"', ',', '[', ']', '{', '}', ' ']) {
+        format!("'{}'", raw.replace('\'', "''"))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Appends a new `select` policy group to `proxy-groups:` bound to a `proxy-provider`
+/// (or `include-all-proxies: true` when no provider name is given), preserving all other YAML lines.
+pub fn append_mihomo_select_group(
+    yaml_text: &str,
+    group_name: &str,
+    provider_name: Option<&str>,
+) -> Result<String, String> {
+    let name = group_name.trim();
+    if name.is_empty()
+        || name != group_name
+        || name.contains([',', '#', '\r', '\n', '[', ']', ':'])
+    {
+        return Err("策略组名称无效（不能包含 : , # [ ] 或首尾空格）".into());
+    }
+    let existing = extract_proxy_groups(yaml_text);
+    if existing.iter().any(|g| g.id.eq_ignore_ascii_case(name)) {
+        return Err(format!("已存在同名策略组「{name}」"));
+    }
+
+    let eol = if yaml_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = yaml_text.lines().map(String::from).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+
+    let (insert_pos, indent) = if let Some((_, body_start, body_end)) =
+        find_top_level_section(&refs, "proxy-groups")
+    {
+        let mut ind = "  ".to_string();
+        for line in &refs[body_start..body_end] {
+            if line.trim_start().starts_with("- ") {
+                ind = " ".repeat(leading_spaces(line));
+                break;
+            }
+        }
+        let mut pos = body_end;
+        while pos > body_start && lines[pos - 1].trim().is_empty() {
+            pos -= 1;
+        }
+        (pos, ind)
+    } else {
+        if !lines.last().is_some_and(|l| l.is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("proxy-groups:".to_string());
+        (lines.len(), "  ".to_string())
+    };
+
+    let qname = quote_yaml_scalar(name);
+    let mut block = vec![
+        format!("{indent}- name: {qname}"),
+        format!("{indent}  type: select"),
+    ];
+    if let Some(prov) = provider_name.map(str::trim).filter(|s| !s.is_empty()) {
+        block.push(format!("{indent}  use:"));
+        block.push(format!("{indent}    - {}", quote_yaml_scalar(prov)));
+    } else {
+        block.push(format!("{indent}  include-all-proxies: true"));
+    }
+
+    for (offset, line) in block.into_iter().enumerate() {
+        lines.insert(insert_pos + offset, line);
+    }
+
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    Ok(out)
+}
+
 /// Evaluates a domain against mihomo rules (from `/rules` API or local YAML)
 /// and resolves the policy group chain using `groups`.
 pub fn explain_domain_against_rules(

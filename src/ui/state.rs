@@ -13,10 +13,154 @@ use gpui_kit::*;
 
 use super::{InspectorMode, RuleKindFilter, ZoomDragState};
 use crate::apps::InstalledApp;
+use crate::surge::capture::{
+    BrowserFilter, CaptureMode, CaptureSummary, CapturedRequest,
+};
 use crate::surge::{
     AppTrafficGroup, ChangeItem, DnsLatencyReport, HourlyTrafficReport, ProcessTrafficBreakdown,
     RouteExplain, RuleType, RuleUsageStat, TrafficStatDb, TrafficSummary, TrafficWindow,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CapturePhase {
+    Idle,
+    Recording,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureFilter {
+    All,
+    Direct,
+    Final,
+    Override,
+    Selected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppRouteScope {
+    WholeApp,
+    DomainsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WinProcessMatch {
+    Name,
+    Path,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExitPickerTab {
+    Subscription,
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CaptureExitSelection {
+    Subscription {
+        resource_id: String,
+        pinned_node: Option<String>,
+    },
+    Group(String),
+}
+
+pub(super) struct CaptureState {
+    pub mode: CaptureMode,
+    pub phase: CapturePhase,
+    pub is_appending: bool,
+    pub url_input: Entity<InputState>,
+    pub search_input: Entity<InputState>,
+    pub note_input: Entity<InputState>,
+    pub exit_search_input: Entity<InputState>,
+    pub custom_group_input: Entity<InputState>,
+    pub app_picker_search: Entity<InputState>,
+    pub browser_filter: BrowserFilter,
+    pub browser_menu_open: bool,
+    pub target_app_key: Option<String>,
+    pub target_app_label: String,
+    pub app_picker_open: bool,
+    // Recording runtime state (persists across view navigation!)
+    pub poll_seq: u64,
+    pub started_at: Option<std::time::Instant>,
+    pub elapsed_secs: u64,
+    pub last_duration_secs: u64,
+    pub watermark_id: u64,
+    pub baseline_roots: HashSet<String>,
+    pub raw_requests: HashMap<String, CapturedRequest>,
+    pub live_feed: Vec<CapturedRequest>,
+    pub filtered_noise_live: usize,
+    // Summarized results state
+    pub summary: CaptureSummary,
+    pub selected_app_key: Option<String>,
+    pub app_route_scope: AppRouteScope,
+    pub app_include_children: bool,
+    pub win_process_match: WinProcessMatch,
+    pub filter: CaptureFilter,
+    pub noise_expanded: bool,
+    pub batch_extended_matching: bool,
+    // Exit picker & preview dock state
+    pub exit_tab: ExitPickerTab,
+    pub exit_selection: CaptureExitSelection,
+    pub exit_node_drawer_open: bool,
+    pub exit_popover_open: bool,
+    pub preview_open: bool,
+    pub applying: bool,
+    pub last_error: Option<String>,
+}
+
+impl CaptureState {
+    pub fn new(
+        url_input: Entity<InputState>,
+        search_input: Entity<InputState>,
+        note_input: Entity<InputState>,
+        exit_search_input: Entity<InputState>,
+        custom_group_input: Entity<InputState>,
+        app_picker_search: Entity<InputState>,
+        default_exit: CaptureExitSelection,
+        default_tab: ExitPickerTab,
+    ) -> Self {
+        Self {
+            mode: CaptureMode::Web,
+            phase: CapturePhase::Idle,
+            is_appending: false,
+            url_input,
+            search_input,
+            note_input,
+            exit_search_input,
+            custom_group_input,
+            app_picker_search,
+            browser_filter: BrowserFilter::Auto,
+            browser_menu_open: false,
+            target_app_key: None,
+            target_app_label: "全部活跃 App（录完再选）".to_string(),
+            app_picker_open: false,
+            poll_seq: 0,
+            started_at: None,
+            elapsed_secs: 0,
+            last_duration_secs: 0,
+            watermark_id: 0,
+            baseline_roots: HashSet::new(),
+            raw_requests: HashMap::new(),
+            live_feed: Vec::new(),
+            filtered_noise_live: 0,
+            summary: CaptureSummary::default(),
+            selected_app_key: None,
+            app_route_scope: AppRouteScope::WholeApp,
+            app_include_children: true,
+            win_process_match: WinProcessMatch::Name,
+            filter: CaptureFilter::All,
+            noise_expanded: false,
+            batch_extended_matching: false,
+            exit_tab: default_tab,
+            exit_selection: default_exit,
+            exit_node_drawer_open: false,
+            exit_popover_open: false,
+            preview_open: false,
+            applying: false,
+            last_error: None,
+        }
+    }
+}
 
 pub(super) struct DiagnosticsState {
     pub input: Entity<InputState>,

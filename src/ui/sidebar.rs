@@ -1,3 +1,5 @@
+use super::capture::format_capture_duration;
+use super::state::CapturePhase;
 use super::style::*;
 use super::*;
 
@@ -6,6 +8,15 @@ impl SurgePilotApp {
         let active_rule_count = self.workspace.rules.iter().filter(|r| r.enabled).count();
         let total_rule_count = self.workspace.rules.len();
         let pending_count = self.pending_changes().len();
+        let capture_recording = self.capture.phase == CapturePhase::Recording;
+        let capture_badge = if capture_recording {
+            Some(format_capture_duration(self.capture.elapsed_secs))
+        } else if self.capture.phase == CapturePhase::Done {
+            let cnt = self.capture_current_domains().len();
+            (cnt > 0).then(|| cnt.to_string())
+        } else {
+            None
+        };
 
         let nav_groups: [(
             &str,
@@ -37,11 +48,20 @@ impl SurgePilotApp {
                         false,
                     ),
                     (
+                        ActiveView::TrafficCapture,
+                        "nav-capture",
+                        "流量捕获",
+                        IconName::Eye,
+                        "⌘3",
+                        capture_badge,
+                        capture_recording,
+                    ),
+                    (
                         ActiveView::Dns,
                         "nav-dns",
                         "DNS & Host",
                         IconName::HardDrive,
-                        "⌘3",
+                        "⌘4",
                         None,
                         false,
                     ),
@@ -55,7 +75,7 @@ impl SurgePilotApp {
                         "nav-groups",
                         "策略组",
                         IconName::LayoutDashboard,
-                        "⌘4",
+                        "⌘5",
                         Some(self.workspace.groups.len().to_string()),
                         false,
                     ),
@@ -64,7 +84,7 @@ impl SurgePilotApp {
                         "nav-diag",
                         "路由诊断",
                         IconName::Inspector,
-                        "⌘5",
+                        "⌘6",
                         None,
                         false,
                     ),
@@ -73,7 +93,7 @@ impl SurgePilotApp {
                         "nav-subs",
                         "订阅与规则集",
                         IconName::RefreshCw,
-                        "⌘6",
+                        "⌘7",
                         if self.external_resources.is_empty() {
                             None
                         } else {
@@ -91,7 +111,7 @@ impl SurgePilotApp {
                         "nav-changes",
                         "草稿与变更",
                         IconName::GalleryVerticalEnd,
-                        "⌘7",
+                        "⌘8",
                         if pending_count > 0 {
                             Some(pending_count.to_string())
                         } else if !self.backups.is_empty() {
@@ -106,7 +126,7 @@ impl SurgePilotApp {
                         "nav-final",
                         "最终配置",
                         IconName::FileText,
-                        "⌘8",
+                        "⌘9",
                         None,
                         false,
                     ),
@@ -119,12 +139,13 @@ impl SurgePilotApp {
         let active_pill_y = match self.active_view {
             ActiveView::Routes => px(24.),
             ActiveView::LiveTraffic => px(58.),
-            ActiveView::Dns => px(92.),
-            ActiveView::Groups => px(162.),
-            ActiveView::Diagnostics => px(196.),
-            ActiveView::Subscriptions => px(230.),
-            ActiveView::ChangesAndBackups => px(300.),
-            ActiveView::FinalConfig => px(334.),
+            ActiveView::TrafficCapture => px(92.),
+            ActiveView::Dns => px(126.),
+            ActiveView::Groups => px(196.),
+            ActiveView::Diagnostics => px(230.),
+            ActiveView::Subscriptions => px(264.),
+            ActiveView::ChangesAndBackups => px(334.),
+            ActiveView::FinalConfig => px(368.),
         };
 
         let nav_sections: Vec<AnyElement> = nav_groups
@@ -197,7 +218,11 @@ impl SurgePilotApp {
                                                         FontWeight::MEDIUM
                                                     })
                                                     .bg(if highlight_badge {
-                                                        p.accent
+                                                        if view == ActiveView::TrafficCapture {
+                                                            p.danger
+                                                        } else {
+                                                            p.accent
+                                                        }
                                                     } else if is_active {
                                                         p.accent.opacity(if p.is_dark {
                                                             0.22

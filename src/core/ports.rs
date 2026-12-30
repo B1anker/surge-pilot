@@ -53,6 +53,7 @@ pub trait TelemetryPort: Send + Sync {
     fn fetch_live_traffic(&self) -> RecentTrafficSnapshot;
     fn fetch_dashboard(&self, include_usage: bool) -> TrafficDashboardBundle;
     fn fetch_dns_latency(&self) -> Option<DnsLatencyReport>;
+    fn fetch_capture_requests(&self) -> Result<Vec<crate::surge::capture::CapturedRequest>, String>;
 }
 
 /// External subscriptions, rule-sets, and provider refresh operations.

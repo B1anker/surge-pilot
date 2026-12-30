@@ -138,6 +138,10 @@ impl TelemetryPort for SurgeTelemetryAdapter {
     fn fetch_dns_latency(&self) -> Option<DnsLatencyReport> {
         surge::fetch_dns_latency()
     }
+
+    fn fetch_capture_requests(&self) -> Result<Vec<crate::surge::capture::CapturedRequest>, String> {
+        surge::capture::fetch_capture_requests()
+    }
 }
 
 struct MihomoTelemetryAdapter;
@@ -157,6 +161,10 @@ impl TelemetryPort for MihomoTelemetryAdapter {
 
     fn fetch_dns_latency(&self) -> Option<DnsLatencyReport> {
         surge::mihomo::fetch_dns_latency()
+    }
+
+    fn fetch_capture_requests(&self) -> Result<Vec<crate::surge::capture::CapturedRequest>, String> {
+        surge::mihomo::fetch_capture_requests()
     }
 }
 
@@ -326,6 +334,11 @@ mod tests {
         }
         fn fetch_dns_latency(&self) -> Option<DnsLatencyReport> {
             None
+        }
+        fn fetch_capture_requests(
+            &self,
+        ) -> Result<Vec<crate::surge::capture::CapturedRequest>, String> {
+            Ok(Vec::new())
         }
     }
 

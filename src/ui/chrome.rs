@@ -162,6 +162,12 @@ impl SurgePilotApp {
             );
         }
 
+        if self.active_view == ActiveView::TrafficCapture
+            && self.capture.phase == state::CapturePhase::Done
+        {
+            return None;
+        }
+
         let pending = self.pending_changes();
         if pending.is_empty() && !self.busy {
             return None;

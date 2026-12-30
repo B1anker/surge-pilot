@@ -728,12 +728,17 @@ pub fn fetch_dns_latency() -> Option<DnsLatencyReport> {
 #[derive(Clone, Debug, Default)]
 struct ConnRecord {
     process: String,
+    process_path: String,
     host: String,
     rule_type: String,
     rule_payload: String,
+    policy_group: String,
+    final_node: String,
     up: u64,
     down: u64,
     start_hhmm: String,
+    first_seen_id: u64,
+    start_unix_ms: u64,
     last_seen_seq: u64,
 }
 
@@ -753,6 +758,7 @@ struct SessionTrafficState {
     up_rate_bps: u64,
     down_rate_bps: u64,
     poll_seq: u64,
+    next_conn_id: u64,
     /// All non-internal connections ever observed this session (cumulative latest byte
     /// counters). Kept after a connection closes so short-lived requests still count.
     seen_conns: HashMap<String, ConnRecord>,
@@ -926,6 +932,12 @@ fn ingest_into_state(
             .last()
             .cloned()
             .unwrap_or_else(|| "DIRECT".to_string());
+        let final_node = conn
+            .chains
+            .first()
+            .cloned()
+            .unwrap_or_else(|| policy.clone());
+        let process_path = conn.metadata.process_path.clone();
         let start_hhmm = extract_hhmm_from_rfc3339(&conn.start);
 
         let key = if conn.id.is_empty() {
@@ -933,11 +945,17 @@ fn ingest_into_state(
         } else {
             conn.id
         };
-        let (prev_up, prev_down) = st
-            .seen_conns
-            .get(&key)
-            .map(|c| (c.up, c.down))
-            .unwrap_or((0, 0));
+        let (prev_up, prev_down, first_seen_id, start_unix_ms) = match st.seen_conns.get(&key) {
+            Some(c) => (c.up, c.down, c.first_seen_id, c.start_unix_ms),
+            None => {
+                st.next_conn_id = st.next_conn_id.saturating_add(1);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                (0, 0, st.next_conn_id, now_ms)
+            }
+        };
         let delta_up = conn.upload.saturating_sub(prev_up);
         let delta_down = conn.download.saturating_sub(prev_down);
         let delta_total = delta_up.saturating_add(delta_down);
@@ -957,12 +975,17 @@ fn ingest_into_state(
             key,
             ConnRecord {
                 process,
+                process_path,
                 host,
                 rule_type: conn.rule,
                 rule_payload: conn.rule_payload,
+                policy_group: policy,
+                final_node,
                 up: conn.upload,
                 down: conn.download,
                 start_hhmm,
+                first_seen_id,
+                start_unix_ms,
                 last_seen_seq: seq,
             },
         );
@@ -984,6 +1007,59 @@ fn ingest_into_state(
     // Prune minute buckets outside the retention horizon (retain a few extra days for ThisMonth).
     let cutoff = minute_start - MINUTE_RETENTION_SECS;
     st.minute_buckets.retain(|m, _| *m >= cutoff);
+}
+
+/// Returns captured requests from the mihomo `/connections` session recorder for the Traffic Capture page.
+pub fn fetch_capture_requests() -> Result<Vec<super::capture::CapturedRequest>, String> {
+    let s = load_settings();
+    if poll_connections_with(&s).is_none() && !is_api_reachable_with(&s) {
+        return Err("无法连接到 mihomo API，请确认内核已启动".into());
+    }
+    let Ok(st) = traffic_state().lock() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(st.seen_conns.len());
+    for (id, rec) in &st.seen_conns {
+        let host = super::extract_host(&rec.host).to_ascii_lowercase();
+        if host.is_empty()
+            || host == "localhost"
+            || host.ends_with(".local")
+            || host.parse::<std::net::IpAddr>().is_ok()
+        {
+            continue;
+        }
+        let app_key = super::capture::extract_app_key("", &rec.process_path, &rec.process);
+        let raw_rule = if rec.rule_payload.is_empty() {
+            rec.rule_type.clone()
+        } else {
+            format!("{},{}", rec.rule_type, rec.rule_payload)
+        };
+        out.push(super::capture::CapturedRequest {
+            id: id.clone(),
+            numeric_id: rec.first_seen_id,
+            host,
+            process_name: rec.process.clone(),
+            process_path: rec.process_path.clone(),
+            app_key,
+            up_bytes: rec.up,
+            down_bytes: rec.down,
+            rule: super::capture::compact_rule_source(&raw_rule),
+            policy_group: if rec.policy_group.is_empty() {
+                "DIRECT".to_string()
+            } else {
+                rec.policy_group.clone()
+            },
+            final_node: rec.final_node.clone(),
+            failed: false,
+            start_unix_ms: rec.start_unix_ms,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.numeric_id
+            .cmp(&a.numeric_id)
+            .then_with(|| b.start_unix_ms.cmp(&a.start_unix_ms))
+    });
+    Ok(out)
 }
 
 fn local_day_and_month_starts(now_ts: u64) -> (i64, i64) {
@@ -1970,6 +2046,7 @@ mod tests {
                 down: 8192,
                 start_hhmm: "18:30".into(),
                 last_seen_seq: 1,
+                ..Default::default()
             },
         );
         let snap = build_recent_snapshot(&st);
@@ -1977,6 +2054,15 @@ mod tests {
         assert_eq!(snap.groups.len(), 1);
         assert_eq!(snap.groups[0].hosts[0].host, "api.openai.com");
         assert_eq!(snap.groups[0].down_bytes, 8192);
+
+        // Verify ingest_into_state records policy_group, final_node, process_path, and monotonic first_seen_id
+        let mut st2 = SessionTrafficState::default();
+        ingest_into_state(&mut st2, payload, Instant::now(), 1_700_000_040);
+        let rec = st2.seen_conns.get("conn-1").expect("ingested conn-1");
+        assert_eq!(rec.first_seen_id, 1);
+        assert_eq!(rec.policy_group, "AI");
+        assert_eq!(rec.final_node, "US-01");
+        assert_eq!(rec.process_path, "C:\\Program Files\\Cursor\\Cursor.exe");
     }
 
     #[test]
