@@ -435,7 +435,10 @@ impl SurgePilotApp {
                     .text_xs()
                     .text_color(p.fg_secondary)
                     .whitespace_normal()
-                    .child("确认后将备份主配置，替换此链接并重载 Surge。"),
+                    .child(format!(
+                        "确认后将备份主配置，替换此链接并重载 {}。",
+                        Self::services(cx).capabilities.backend_name
+                    )),
             )
             .child(
                 h_flex()

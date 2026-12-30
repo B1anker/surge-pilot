@@ -1,5 +1,6 @@
 use super::super::{OverrideRule, PolicyGroup, RouteExplain, RuleType, split_surge_csv};
 use crate::surge::hosts::{Edit as HostEdit, Entry as HostEntry};
+use crate::surge::proxies::{LocalProxyEdit, LocalProxyNode};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::IpAddr;
@@ -1130,6 +1131,947 @@ pub fn append_mihomo_select_group(
     Ok(out)
 }
 
+// ============================================================================
+// Mihomo Local Static Proxies (`proxies:`), Fallback Promotion & Group Sources
+// ============================================================================
+
+/// Returns `(start_line, end_line_exclusive, item_indent)` for each top-level list item (`- ...`)
+/// inside a YAML sequence section (`proxies:` or `proxy-groups:`).
+fn find_yaml_seq_items(lines: &[&str], body_start: usize, body_end: usize) -> Vec<(usize, usize, usize)> {
+    let mut seq_indent: Option<usize> = None;
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate().take(body_end).skip(body_start) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if seq_indent.is_none() && (trimmed == "-" || trimmed.starts_with("- ")) {
+            seq_indent = Some(indent);
+        }
+        if Some(indent) == seq_indent && (trimmed == "-" || trimmed.starts_with("- ")) {
+            starts.push((idx, indent));
+        }
+    }
+
+    let mut ranges = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let (start, indent) = starts[i];
+        let mut end = if i + 1 < starts.len() {
+            starts[i + 1].0
+        } else {
+            body_end
+        };
+        while end > start + 1 && lines[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        ranges.push((start, end, indent));
+    }
+    ranges
+}
+
+/// Splits a YAML flow mapping body (without outer `{` and `}`) into `(key, raw_value)` pairs,
+/// respecting quoted strings and nested `{...}` / `[...]`.
+fn split_yaml_flow_pairs(inner: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    let push_pair = |segment: &str, out: &mut Vec<(String, String)>| {
+        let t = segment.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = strip_yaml_quotes(k);
+            let val = v.trim().to_string();
+            if !key.is_empty() {
+                out.push((key, val));
+            }
+        }
+    };
+
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '{' if !in_single && !in_double => {
+                depth_brace += 1;
+                cur.push(ch);
+            }
+            '}' if !in_single && !in_double => {
+                depth_brace -= 1;
+                cur.push(ch);
+            }
+            '[' if !in_single && !in_double => {
+                depth_bracket += 1;
+                cur.push(ch);
+            }
+            ']' if !in_single && !in_double => {
+                depth_bracket -= 1;
+                cur.push(ch);
+            }
+            ',' if !in_single && !in_double && depth_brace == 0 && depth_bracket == 0 => {
+                push_pair(&cur, &mut out);
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    push_pair(&cur, &mut out);
+    out
+}
+
+/// Collapses a nested YAML block (e.g. `ws-opts:` / `plugin-opts:` children) into a valid inline flow map `{...}` or list `[...]`.
+fn collapse_nested_yaml_block(lines: &[&str]) -> String {
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .map(|l| split_yaml_inline_comment(l).0)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+    let base_indent = leading_spaces(non_empty[0]);
+    if non_empty[0].trim_start().starts_with("- ") {
+        let items: Vec<String> = non_empty
+            .iter()
+            .filter_map(|l| l.trim().strip_prefix("- ").map(|v| v.trim().to_string()))
+            .collect();
+        return format!("[{}]", items.join(", "));
+    }
+
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i < non_empty.len() {
+        let line = non_empty[i];
+        if leading_spaces(line) != base_indent {
+            i += 1;
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some((k, rest)) = trimmed.split_once(':') {
+            let key = strip_yaml_quotes(k);
+            let val = rest.trim();
+            if val.is_empty() {
+                let mut j = i + 1;
+                while j < non_empty.len() && leading_spaces(non_empty[j]) > base_indent {
+                    j += 1;
+                }
+                let child = collapse_nested_yaml_block(&non_empty[i + 1..j]);
+                if !child.is_empty() {
+                    pairs.push(format!("{key}: {child}"));
+                }
+                i = j;
+                continue;
+            } else {
+                pairs.push(format!("{key}: {val}"));
+            }
+        }
+        i += 1;
+    }
+    format!("{{{}}}", pairs.join(", "))
+}
+
+fn parse_mihomo_proxy_item(lines: &[&str], start: usize, end: usize) -> Option<LocalProxyNode> {
+    let first_head = split_yaml_inline_comment(lines[start]).0.trim();
+    let after_dash = first_head.strip_prefix('-')?.trim();
+
+    let mut name = String::new();
+    let mut protocol = String::new();
+    let mut server = String::new();
+    let mut port: u16 = 0;
+    let mut extra_params: Vec<String> = Vec::new();
+
+    if after_dash.starts_with('{') && after_dash.ends_with('}') {
+        let inner = &after_dash[1..after_dash.len() - 1];
+        for (k, raw_v) in split_yaml_flow_pairs(inner) {
+            let kl = k.to_ascii_lowercase();
+            let unq = strip_yaml_quotes(&raw_v);
+            match kl.as_str() {
+                "name" => name = unq,
+                "type" => protocol = unq.to_ascii_lowercase(),
+                "server" => server = unq,
+                "port" => port = unq.parse().unwrap_or(0),
+                _ => extra_params.push(format!("{k}={raw_v}")),
+            }
+        }
+    } else {
+        // Multi-line YAML mapping item.
+        let dash_col = leading_spaces(lines[start]);
+        let prop_indent = if !after_dash.is_empty() {
+            dash_col + 2
+        } else {
+            (start + 1..end)
+                .find_map(|i| {
+                    let t = lines[i].trim();
+                    (!t.is_empty() && !t.starts_with('#')).then(|| leading_spaces(lines[i]))
+                })
+                .unwrap_or(dash_col + 2)
+        };
+
+        let mut i = start;
+        while i < end {
+            let raw = split_yaml_inline_comment(lines[i]).0;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                i += 1;
+                continue;
+            }
+            let (is_prop_level, body) = if i == start {
+                if after_dash.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                (true, after_dash)
+            } else {
+                (leading_spaces(raw) == prop_indent, trimmed)
+            };
+            if !is_prop_level {
+                i += 1;
+                continue;
+            }
+            if let Some((k, rest)) = body.split_once(':') {
+                let key = strip_yaml_quotes(k);
+                let kl = key.to_ascii_lowercase();
+                let val_trimmed = rest.trim();
+                let raw_val = if val_trimmed.is_empty() {
+                    let mut j = i + 1;
+                    while j < end {
+                        let jt = lines[j].trim();
+                        if !jt.is_empty() && !jt.starts_with('#') && leading_spaces(lines[j]) <= prop_indent {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let collapsed = collapse_nested_yaml_block(&lines[i + 1..j]);
+                    i = j;
+                    collapsed
+                } else {
+                    i += 1;
+                    val_trimmed.to_string()
+                };
+                let unq = strip_yaml_quotes(&raw_val);
+                match kl.as_str() {
+                    "name" => name = unq,
+                    "type" => protocol = unq.to_ascii_lowercase(),
+                    "server" => server = unq,
+                    "port" => port = unq.parse().unwrap_or(0),
+                    _ if !raw_val.is_empty() => extra_params.push(format!("{key}={raw_val}")),
+                    _ => {}
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if name.is_empty() || protocol.is_empty() || server.is_empty() || port == 0 {
+        return None;
+    }
+    Some(LocalProxyNode {
+        name,
+        protocol,
+        server,
+        port,
+        params: extra_params.join(", "),
+        line_index: start,
+    })
+}
+
+/// Parses static proxy entries declared directly inside the YAML `proxies:` section.
+pub fn parse_mihomo_local_proxies(yaml_text: &str) -> Vec<LocalProxyNode> {
+    let lines: Vec<&str> = yaml_text.lines().collect();
+    let Some((_, body_start, body_end)) = find_top_level_section(&lines, "proxies") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (start, end, _) in find_yaml_seq_items(&lines, body_start, body_end) {
+        if let Some(node) = parse_mihomo_proxy_item(&lines, start, end) {
+            out.push(node);
+        }
+    }
+    out
+}
+
+fn validate_mihomo_proxy_edit(edit: &LocalProxyEdit) -> Result<(String, String, String, u16), String> {
+    let name = edit.name.trim().to_string();
+    if name.is_empty() || name.contains(['=', ',', '\r', '\n', '[', ']', '#']) {
+        return Err("节点名称无效（不能包含 = , # [ ] 或换行）".into());
+    }
+    let protocol = edit.protocol.trim().to_ascii_lowercase();
+    if protocol.is_empty()
+        || !protocol
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("协议类型无效，例如 ss、trojan、vmess、vless、socks5、http、hysteria2".into());
+    }
+    let server = edit.server.trim().to_string();
+    if server.is_empty() || server.contains([' ', ',', '\r', '\n', '#']) {
+        return Err("请输入有效的服务器 IP 或域名".into());
+    }
+    if edit.port == 0 {
+        return Err("端口号必须在 1–65535 之间".into());
+    }
+    if let Some(ref p) = edit.params {
+        if p.contains(['\r', '\n']) {
+            return Err("附加参数不能包含换行".into());
+        }
+    }
+    Ok((name, protocol, server, edit.port))
+}
+
+fn split_param_entries(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth_brace = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    let push_one = |seg: &str, out: &mut Vec<(String, String)>| {
+        let t = seg.trim();
+        if t.is_empty() {
+            return;
+        }
+        // Accept `key=value` (primary) or `key: value` when `=` is absent before `:`.
+        let split = match (t.find('='), t.find(':')) {
+            (Some(eq), Some(col)) if eq < col => Some((&t[..eq], &t[eq + 1..])),
+            (Some(eq), None) => Some((&t[..eq], &t[eq + 1..])),
+            (_, Some(col)) => Some((&t[..col], &t[col + 1..])),
+            _ => None,
+        };
+        if let Some((k, v)) = split {
+            let mut key = strip_yaml_quotes(k);
+            // Gently map common Surge parameter aliases to mihomo keys if typed by user.
+            if key.eq_ignore_ascii_case("encrypt-method") {
+                key = "cipher".to_string();
+            } else if key.eq_ignore_ascii_case("udp-relay") {
+                key = "udp".to_string();
+            }
+            let val = v.trim().to_string();
+            if !key.is_empty()
+                && !val.is_empty()
+                && !matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "name" | "type" | "server" | "port"
+                )
+            {
+                out.push((key, val));
+            }
+        }
+    };
+
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '{' if !in_single && !in_double => {
+                depth_brace += 1;
+                cur.push(ch);
+            }
+            '}' if !in_single && !in_double => {
+                depth_brace -= 1;
+                cur.push(ch);
+            }
+            '[' if !in_single && !in_double => {
+                depth_bracket += 1;
+                cur.push(ch);
+            }
+            ']' if !in_single && !in_double => {
+                depth_bracket -= 1;
+                cur.push(ch);
+            }
+            ',' if !in_single && !in_double && depth_brace == 0 && depth_bracket == 0 => {
+                push_one(&cur, &mut out);
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    push_one(&cur, &mut out);
+    out
+}
+
+fn format_yaml_param_value(raw: &str) -> String {
+    let t = raw.trim();
+    if (t.starts_with('{') && t.ends_with('}'))
+        || (t.starts_with('[') && t.ends_with(']'))
+        || (t.starts_with('"') && t.ends_with('"'))
+        || (t.starts_with('\'') && t.ends_with('\''))
+        || matches!(t, "true" | "false" | "null")
+        || t.parse::<i64>().is_ok()
+    {
+        t.to_string()
+    } else {
+        quote_yaml_scalar(t)
+    }
+}
+
+fn format_mihomo_proxy_block(
+    indent: &str,
+    name: &str,
+    protocol: &str,
+    server: &str,
+    port: u16,
+    params: &str,
+) -> Vec<String> {
+    let mut block = vec![
+        format!("{indent}- name: {}", quote_yaml_scalar(name)),
+        format!("{indent}  type: {}", quote_yaml_scalar(protocol)),
+        format!("{indent}  server: {}", quote_yaml_scalar(server)),
+        format!("{indent}  port: {port}"),
+    ];
+    for (k, v) in split_param_entries(params) {
+        block.push(format!("{indent}  {k}: {}", format_yaml_param_value(&v)));
+    }
+    block
+}
+
+fn patch_mihomo_proxy_in_place(
+    item_lines: &[String],
+    name: &str,
+    protocol: &str,
+    server: &str,
+    port: u16,
+) -> Vec<String> {
+    if item_lines.is_empty() {
+        return Vec::new();
+    }
+    let first_line = &item_lines[0];
+    let (head, comment) = split_yaml_inline_comment(first_line);
+    let trimmed_head = head.trim();
+    if let Some(after_dash) = trimmed_head.strip_prefix('-') {
+        let after_trimmed = after_dash.trim();
+        if after_trimmed.starts_with('{') && after_trimmed.ends_with('}') {
+            let indent = " ".repeat(leading_spaces(first_line));
+            let inner = &after_trimmed[1..after_trimmed.len() - 1];
+            let mut pairs = split_yaml_flow_pairs(inner);
+            let mut set_key = |target_k: &str, new_val: String| {
+                if let Some((_, v)) = pairs
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(target_k))
+                {
+                    *v = new_val;
+                } else {
+                    pairs.push((target_k.to_string(), new_val));
+                }
+            };
+            set_key("name", quote_yaml_scalar(name));
+            set_key("type", quote_yaml_scalar(protocol));
+            set_key("server", quote_yaml_scalar(server));
+            set_key("port", port.to_string());
+            let body: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            let mut rebuilt = format!("{indent}- {{{}}}", body.join(", "));
+            if !comment.is_empty() {
+                rebuilt.push_str(" # ");
+                rebuilt.push_str(&comment);
+            }
+            return vec![rebuilt];
+        }
+    }
+
+    // Multi-line block: update name/type/server/port at item property indent, keeping everything else intact.
+    let dash_col = leading_spaces(first_line);
+    let after_dash = trimmed_head.strip_prefix('-').unwrap_or("").trim();
+    let prop_indent = if !after_dash.is_empty() {
+        dash_col + 2
+    } else {
+        item_lines
+            .iter()
+            .skip(1)
+            .find_map(|l| {
+                let t = l.trim();
+                (!t.is_empty() && !t.starts_with('#')).then(|| leading_spaces(l))
+            })
+            .unwrap_or(dash_col + 2)
+    };
+
+    let mut out = item_lines.to_vec();
+    let mut seen_name = false;
+    let mut seen_type = false;
+    let mut seen_server = false;
+    let mut seen_port = false;
+
+    for (idx, line) in out.iter_mut().enumerate() {
+        let (h, c) = split_yaml_inline_comment(line);
+        let t = h.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let (is_prop, prefix, body) = if idx == 0 {
+            let Some(rest) = t.strip_prefix('-') else {
+                continue;
+            };
+            let rest_t = rest.trim();
+            if rest_t.is_empty() {
+                continue;
+            }
+            let pref = format!("{}- ", " ".repeat(dash_col));
+            (true, pref, rest_t)
+        } else {
+            (
+                leading_spaces(h) == prop_indent,
+                " ".repeat(prop_indent),
+                t,
+            )
+        };
+        if !is_prop {
+            continue;
+        }
+        let Some((k, _)) = body.split_once(':') else {
+            continue;
+        };
+        let key = strip_yaml_quotes(k);
+        let replacement = match key.to_ascii_lowercase().as_str() {
+            "name" => {
+                seen_name = true;
+                Some(format!("{prefix}name: {}", quote_yaml_scalar(name)))
+            }
+            "type" => {
+                seen_type = true;
+                Some(format!("{prefix}type: {}", quote_yaml_scalar(protocol)))
+            }
+            "server" => {
+                seen_server = true;
+                Some(format!("{prefix}server: {}", quote_yaml_scalar(server)))
+            }
+            "port" => {
+                seen_port = true;
+                Some(format!("{prefix}port: {port}"))
+            }
+            _ => None,
+        };
+        if let Some(mut new_line) = replacement {
+            if !c.is_empty() {
+                new_line.push_str(" # ");
+                new_line.push_str(&c);
+            }
+            *line = new_line;
+        }
+    }
+
+    let pfx = " ".repeat(prop_indent);
+    if !seen_name {
+        out.push(format!("{pfx}name: {}", quote_yaml_scalar(name)));
+    }
+    if !seen_type {
+        out.push(format!("{pfx}type: {}", quote_yaml_scalar(protocol)));
+    }
+    if !seen_server {
+        out.push(format!("{pfx}server: {}", quote_yaml_scalar(server)));
+    }
+    if !seen_port {
+        out.push(format!("{pfx}port: {port}"));
+    }
+    out
+}
+
+/// Inserts a new static proxy or updates an existing one in mihomo's `proxies:` YAML section.
+/// When editing with `edit.params == None`, updates `name`/`type`/`server`/`port` in-place
+/// and preserves all remaining YAML keys, nested blocks, and comments losslessly.
+pub fn upsert_mihomo_local_proxy(
+    yaml_text: &str,
+    old_name: Option<&str>,
+    edit: &LocalProxyEdit,
+) -> Result<String, String> {
+    let (name, protocol, server, port) = validate_mihomo_proxy_edit(edit)?;
+    let existing = parse_mihomo_local_proxies(yaml_text);
+
+    if existing.iter().any(|n| {
+        n.name.eq_ignore_ascii_case(&name)
+            && old_name.is_none_or(|old| !n.name.eq_ignore_ascii_case(old))
+    }) {
+        return Err(format!("已存在同名本地节点「{name}」"));
+    }
+
+    let eol = if yaml_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = yaml_text.lines().map(String::from).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+
+    if let Some(target_old) = old_name {
+        let (_, body_start, body_end) =
+            find_top_level_section(&refs, "proxies").ok_or("配置中找不到 proxies: 段")?;
+        let ranges = find_yaml_seq_items(&refs, body_start, body_end);
+        let found = ranges.into_iter().find(|(s, e, _)| {
+            parse_mihomo_proxy_item(&refs, *s, *e)
+                .is_some_and(|n| n.name.eq_ignore_ascii_case(target_old))
+        });
+        let Some((start, end, indent_len)) = found else {
+            return Err(format!("未找到本地静态节点「{target_old}」"));
+        };
+        let replacement = match &edit.params {
+            None => patch_mihomo_proxy_in_place(&lines[start..end], &name, &protocol, &server, port),
+            Some(p) => {
+                let indent = " ".repeat(indent_len);
+                format_mihomo_proxy_block(&indent, &name, &protocol, &server, port, p)
+            }
+        };
+        lines.splice(start..end, replacement);
+    } else {
+        let params = edit.params.as_deref().unwrap_or("");
+        if let Some((_, body_start, body_end)) = find_top_level_section(&refs, "proxies") {
+            let mut indent_len = 2usize;
+            for line in &refs[body_start..body_end] {
+                if line.trim_start().starts_with("- ") {
+                    indent_len = leading_spaces(line);
+                    break;
+                }
+            }
+            let mut insert_pos = body_end;
+            while insert_pos > body_start && lines[insert_pos - 1].trim().is_empty() {
+                insert_pos -= 1;
+            }
+            let indent = " ".repeat(indent_len);
+            let block = format_mihomo_proxy_block(&indent, &name, &protocol, &server, port, params);
+            for (offset, l) in block.into_iter().enumerate() {
+                lines.insert(insert_pos + offset, l);
+            }
+        } else {
+            // Insert a new `proxies:` section cleanly right before `proxy-groups:` (or at end).
+            let insert_pos = find_top_level_section(&refs, "proxy-groups")
+                .map(|(h, _, _)| h)
+                .unwrap_or(lines.len());
+            let mut block = vec!["proxies:".to_string()];
+            block.extend(format_mihomo_proxy_block(
+                "  ", &name, &protocol, &server, port, params,
+            ));
+            block.push(String::new());
+            for (offset, l) in block.into_iter().enumerate() {
+                lines.insert(insert_pos + offset, l);
+            }
+        }
+    }
+
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    Ok(out)
+}
+
+/// Deletes a local static proxy entry from mihomo's `proxies:` YAML section.
+pub fn delete_mihomo_local_proxy(yaml_text: &str, name: &str) -> Result<String, String> {
+    let eol = if yaml_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = yaml_text.lines().map(String::from).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (_, body_start, body_end) =
+        find_top_level_section(&refs, "proxies").ok_or("配置中找不到 proxies: 段")?;
+    let found = find_yaml_seq_items(&refs, body_start, body_end)
+        .into_iter()
+        .find(|(s, e, _)| {
+            parse_mihomo_proxy_item(&refs, *s, *e)
+                .is_some_and(|n| n.name.eq_ignore_ascii_case(name))
+        });
+    let Some((start, end, _)) = found else {
+        return Err(format!("未找到本地静态节点「{name}」"));
+    };
+    lines.drain(start..end);
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    Ok(out)
+}
+
+fn find_mihomo_group_item(
+    lines: &[&str],
+    group_name: &str,
+) -> Option<(usize, usize, usize, String)> {
+    let (_, body_start, body_end) = find_top_level_section(lines, "proxy-groups")?;
+    for (start, end, indent) in find_yaml_seq_items(lines, body_start, body_end) {
+        let mut name = String::new();
+        let mut kind = String::new();
+        for line in &lines[start..end] {
+            let trimmed = split_yaml_inline_comment(line).0.trim();
+            let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            if let Some(rest) = body.strip_prefix("name:") {
+                if name.is_empty() {
+                    name = strip_yaml_quotes(rest);
+                }
+            } else if let Some(rest) = body.strip_prefix("type:") {
+                if kind.is_empty() {
+                    kind = strip_yaml_quotes(rest);
+                }
+            }
+        }
+        if name == group_name {
+            return Some((start, end, indent, kind));
+        }
+    }
+    None
+}
+
+/// Promotes `member_name` to the first slot of a mihomo policy group's `proxies:` list
+/// (supporting both inline `[A, B]` and multi-line `- A` lists).
+pub fn promote_mihomo_group_member(
+    yaml_text: &str,
+    group_name: &str,
+    member_name: &str,
+) -> Result<String, String> {
+    let eol = if yaml_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = yaml_text.lines().map(String::from).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((start, end, _, _)) = find_mihomo_group_item(&refs, group_name) else {
+        return Err(format!("未在 proxy-groups 中找到策略组「{group_name}」"));
+    };
+
+    let mut proxies_hdr: Option<(usize, usize)> = None;
+    for idx in start..end {
+        let (head, _) = split_yaml_inline_comment(&lines[idx]);
+        let trimmed = head.trim();
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        if body == "proxies:" || body.starts_with("proxies: ") {
+            proxies_hdr = Some((idx, leading_spaces(&lines[idx])));
+            break;
+        }
+    }
+    let Some((hdr_idx, hdr_indent)) = proxies_hdr else {
+        return Err(format!("策略组「{group_name}」没有可排序的静态 proxies 列表"));
+    };
+
+    let (head, comment) = split_yaml_inline_comment(&lines[hdr_idx]);
+    let trimmed = head.trim();
+    if let Some(rest) = trimmed.strip_prefix("proxies:") {
+        let r = rest.trim();
+        if r.starts_with('[') && r.ends_with(']') {
+            let mut items: Vec<String> = r[1..r.len() - 1]
+                .split(',')
+                .map(strip_yaml_quotes)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let Some(pos) = items.iter().position(|m| m.eq_ignore_ascii_case(member_name)) else {
+                return Err(format!("策略组「{group_name}」中未找到成员「{member_name}」"));
+            };
+            if pos == 0 {
+                return Err(format!("「{member_name}」已经是「{group_name}」的首选节点"));
+            }
+            let chosen = items.remove(pos);
+            items.insert(0, chosen);
+            let formatted: Vec<String> = items.iter().map(|s| quote_yaml_scalar(s)).collect();
+            let pfx = " ".repeat(hdr_indent);
+            let mut new_line = format!("{pfx}proxies: [{}]", formatted.join(", "));
+            if !comment.is_empty() {
+                new_line.push_str(" # ");
+                new_line.push_str(&comment);
+            }
+            lines[hdr_idx] = new_line;
+            let mut out = lines.join(eol);
+            out.push_str(eol);
+            return Ok(out);
+        }
+    }
+
+    // Multi-line `proxies:` list
+    let mut item_indices = Vec::new();
+    for idx in (hdr_idx + 1)..end {
+        let t = lines[idx].trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if leading_spaces(&lines[idx]) <= hdr_indent && !t.starts_with("- ") {
+            break;
+        }
+        if t.starts_with("- ") {
+            item_indices.push(idx);
+        }
+    }
+    let Some(pos) = item_indices.iter().position(|&idx| {
+        let body = split_yaml_inline_comment(&lines[idx]).0.trim();
+        body.strip_prefix("- ")
+            .map(strip_yaml_quotes)
+            .is_some_and(|m| m.eq_ignore_ascii_case(member_name))
+    }) else {
+        return Err(format!("策略组「{group_name}」中未找到成员「{member_name}」"));
+    };
+    if pos == 0 {
+        return Err(format!("「{member_name}」已经是「{group_name}」的首选节点"));
+    }
+    let target_idx = item_indices[pos];
+    let first_idx = item_indices[0];
+    let moved_line = lines.remove(target_idx);
+    lines.insert(first_idx, moved_line);
+
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    Ok(out)
+}
+
+/// Inspects a mihomo policy group's source binding: `(include_all_proxies, use_providers)`.
+pub fn mihomo_group_source_binding(yaml_text: &str, group_name: &str) -> (bool, Vec<String>) {
+    let lines: Vec<&str> = yaml_text.lines().collect();
+    let Some((start, end, _, _)) = find_mihomo_group_item(&lines, group_name) else {
+        return (false, Vec::new());
+    };
+    let mut include_all = false;
+    let mut providers = Vec::new();
+    let mut in_use = false;
+    let mut use_indent = 0usize;
+
+    for line in &lines[start..end] {
+        let head = split_yaml_inline_comment(line).0;
+        let trimmed = head.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        if in_use {
+            if leading_spaces(head) <= use_indent && !trimmed.starts_with("- ") {
+                in_use = false;
+            } else if let Some(item) = trimmed.strip_prefix("- ") {
+                let v = strip_yaml_quotes(item);
+                if !v.is_empty() {
+                    providers.push(v);
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = body
+            .strip_prefix("include-all-proxies:")
+            .or_else(|| body.strip_prefix("include-all:"))
+        {
+            if rest.trim().eq_ignore_ascii_case("true") {
+                include_all = true;
+            }
+        } else if let Some(rest) = body.strip_prefix("use:") {
+            let r = rest.trim();
+            if r.starts_with('[') && r.ends_with(']') {
+                for item in r[1..r.len() - 1].split(',') {
+                    let v = strip_yaml_quotes(item);
+                    if !v.is_empty() {
+                        providers.push(v);
+                    }
+                }
+            } else {
+                in_use = true;
+                use_indent = leading_spaces(head);
+            }
+        }
+    }
+    (include_all, providers)
+}
+
+/// Switches a mihomo `select` policy group's source between `include-all-proxies: true` (`None`)
+/// and a specific `proxy-provider` via `use: [<provider>]` (`Some(provider)`).
+pub fn replace_mihomo_group_source(
+    yaml_text: &str,
+    group_name: &str,
+    provider_name: Option<&str>,
+) -> Result<String, String> {
+    let eol = if yaml_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = yaml_text.lines().map(String::from).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((start, end, item_indent, kind)) = find_mihomo_group_item(&refs, group_name) else {
+        return Err(format!("未在 proxy-groups 中找到策略组「{group_name}」"));
+    };
+    if !kind.eq_ignore_ascii_case("select") && !kind.is_empty() {
+        return Err("只有手动选择（select）策略组支持切换订阅源".into());
+    }
+
+    let prop_indent = item_indent + 2;
+    let pfx = " ".repeat(prop_indent);
+
+    // Keep non-source lines (name, type, filter, icon, etc.), stripping old `use:`, `proxies:`, `include-all*`.
+    let mut kept = Vec::new();
+    let mut idx = start;
+    while idx < end {
+        let raw = &lines[idx];
+        let head = split_yaml_inline_comment(raw).0;
+        let trimmed = head.trim();
+        let is_prop_key = idx > start && leading_spaces(head) == prop_indent;
+        if is_prop_key
+            && (trimmed.starts_with("include-all-proxies:")
+                || trimmed.starts_with("include-all:")
+                || trimmed == "use:"
+                || trimmed.starts_with("use: ")
+                || trimmed == "proxies:"
+                || trimmed.starts_with("proxies: "))
+        {
+            let has_inline_val = trimmed
+                .split_once(':')
+                .is_some_and(|(_, v)| !v.trim().is_empty());
+            idx += 1;
+            if !has_inline_val {
+                while idx < end {
+                    let jt = lines[idx].trim();
+                    if !jt.is_empty()
+                        && !jt.starts_with('#')
+                        && leading_spaces(&lines[idx]) <= prop_indent
+                        && !jt.starts_with("- ")
+                    {
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        kept.push(raw.clone());
+        idx += 1;
+    }
+
+    if let Some(prov) = provider_name.map(str::trim).filter(|s| !s.is_empty()) {
+        kept.push(format!("{pfx}use:"));
+        kept.push(format!("{pfx}  - {}", quote_yaml_scalar(prov)));
+    } else {
+        kept.push(format!("{pfx}include-all-proxies: true"));
+    }
+
+    lines.splice(start..end, kept);
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    Ok(out)
+}
+
 /// Evaluates a domain against mihomo rules (from `/rules` API or local YAML)
 /// and resolves the policy group chain using `groups`.
 pub fn explain_domain_against_rules(
@@ -1448,5 +2390,213 @@ rules:
         assert_eq!(explain.policy_group, "AI");
         assert_eq!(explain.final_node, "HK-01");
         assert_eq!(explain.matched_rule, "DOMAIN-SUFFIX,openai.com,AI");
+    }
+
+    #[test]
+    fn parses_and_edits_mihomo_local_proxies_losslessly() {
+        let yaml = r#"mixed-port: 7890
+proxies:
+  - name: "DNS Relay HK"
+    type: ss
+    server: 198.51.100.10
+    port: 13005
+    cipher: aes-128-gcm
+    password: secret-hk-password
+    udp: true
+    ws-opts:
+      path: /ws
+      headers:
+        Host: example.com
+  - { name: "DNS Relay US", type: vless, server: us.example.com, port: 443, uuid: "11111111-2222-3333-4444-555555555555", tls: true }
+
+proxy-groups:
+  - name: DNS Relay
+    type: fallback
+    proxies:
+      - DNS Relay HK
+      - DNS Relay US
+"#;
+
+        let parsed = parse_mihomo_local_proxies(yaml);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "DNS Relay HK");
+        assert_eq!(parsed[0].protocol, "ss");
+        assert_eq!(parsed[0].server, "198.51.100.10");
+        assert_eq!(parsed[0].port, 13005);
+        assert!(parsed[0].params.contains("cipher=aes-128-gcm"));
+        assert!(parsed[0].params.contains("ws-opts={"));
+        assert_eq!(parsed[1].name, "DNS Relay US");
+        assert_eq!(parsed[1].protocol, "vless");
+        assert_eq!(parsed[1].server, "us.example.com");
+        assert_eq!(parsed[1].port, 443);
+
+        // Lossless IP/port change on multi-line item preserves password & nested ws-opts verbatim
+        let edited_hk = upsert_mihomo_local_proxy(
+            yaml,
+            Some("DNS Relay HK"),
+            &crate::surge::proxies::LocalProxyEdit {
+                name: "DNS Relay HK".into(),
+                protocol: "ss".into(),
+                server: "203.0.113.88".into(),
+                port: 13099,
+                params: None,
+            },
+        )
+        .unwrap();
+        assert!(edited_hk.contains("server: 203.0.113.88"));
+        assert!(edited_hk.contains("port: 13099"));
+        assert!(edited_hk.contains("password: secret-hk-password"));
+        assert!(edited_hk.contains("ws-opts:\n      path: /ws\n      headers:\n        Host: example.com"));
+
+        // Lossless IP change on inline `{...}` item preserves uuid & tls
+        let edited_us = upsert_mihomo_local_proxy(
+            &edited_hk,
+            Some("DNS Relay US"),
+            &crate::surge::proxies::LocalProxyEdit {
+                name: "DNS Relay US".into(),
+                protocol: "vless".into(),
+                server: "198.51.100.77".into(),
+                port: 8443,
+                params: None,
+            },
+        )
+        .unwrap();
+        assert!(edited_us.contains("server: 198.51.100.77"));
+        assert!(edited_us.contains("port: 8443"));
+        assert!(edited_us.contains("11111111-2222-3333-4444-555555555555"));
+        assert!(edited_us.contains("tls: true"));
+
+        // Creating new proxy with Surge-style param aliases normalizes to mihomo keys
+        let created = upsert_mihomo_local_proxy(
+            &edited_us,
+            None,
+            &crate::surge::proxies::LocalProxyEdit {
+                name: "HomeStatic".into(),
+                protocol: "ss".into(),
+                server: "192.0.2.5".into(),
+                port: 8388,
+                params: Some("encrypt-method=aes-256-gcm, password=pw123, udp-relay=true".into()),
+            },
+        )
+        .unwrap();
+        assert!(created.contains("name: HomeStatic"));
+        assert!(created.contains("cipher: aes-256-gcm"));
+        assert!(created.contains("udp: true"));
+
+        // Reject duplicate name
+        assert!(
+            upsert_mihomo_local_proxy(
+                &created,
+                None,
+                &crate::surge::proxies::LocalProxyEdit {
+                    name: "HomeStatic".into(),
+                    protocol: "ss".into(),
+                    server: "192.0.2.6".into(),
+                    port: 8388,
+                    params: None,
+                },
+            )
+            .is_err()
+        );
+
+        // Delete newly added proxy
+        let deleted = delete_mihomo_local_proxy(&created, "HomeStatic").unwrap();
+        assert!(!deleted.contains("HomeStatic"));
+        assert!(deleted.contains("DNS Relay HK"));
+        assert!(deleted.contains("DNS Relay US"));
+
+        // Create into YAML without an existing `proxies:` section inserts it before `proxy-groups:`
+        let minimal = "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [DIRECT]\n";
+        let inserted = upsert_mihomo_local_proxy(
+            minimal,
+            None,
+            &crate::surge::proxies::LocalProxyEdit {
+                name: "Node1".into(),
+                protocol: "trojan".into(),
+                server: "198.51.100.1".into(),
+                port: 443,
+                params: Some("password=abc".into()),
+            },
+        )
+        .unwrap();
+        assert!(inserted.find("proxies:\n").unwrap() < inserted.find("proxy-groups:\n").unwrap());
+        assert_eq!(parse_mihomo_local_proxies(&inserted).len(), 1);
+    }
+
+    #[test]
+    fn promotes_mihomo_fallback_group_member_block_and_inline() {
+        let block_yaml = r#"proxy-groups:
+  - name: DNS Relay
+    type: fallback
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - DNS Relay HK
+      - DNS Relay US
+      - DIRECT
+"#;
+        let promoted = promote_mihomo_group_member(block_yaml, "DNS Relay", "DNS Relay US").unwrap();
+        let hk_pos = promoted.find("- DNS Relay HK").unwrap();
+        let us_pos = promoted.find("- DNS Relay US").unwrap();
+        assert!(us_pos < hk_pos, "US should now precede HK:\n{promoted}");
+        assert!(promoted.contains("interval: 300"));
+        assert!(promote_mihomo_group_member(&promoted, "DNS Relay", "DNS Relay US").is_err());
+
+        let inline_yaml = r#"proxy-groups:
+  - name: DNS Relay
+    type: fallback
+    proxies: ["DNS Relay HK", "DNS Relay US"]
+"#;
+        let promoted_inline =
+            promote_mihomo_group_member(inline_yaml, "DNS Relay", "DNS Relay US").unwrap();
+        let us_i = promoted_inline.find("DNS Relay US").unwrap();
+        let hk_i = promoted_inline.find("DNS Relay HK").unwrap();
+        assert!(us_i < hk_i, "inline promote failed:\n{promoted_inline}");
+    }
+
+    #[test]
+    fn reads_and_replaces_mihomo_group_source() {
+        let yaml = r#"proxy-providers:
+  SubA:
+    type: http
+    url: https://a.example.com/sub
+  SubB:
+    type: http
+    url: https://b.example.com/sub
+
+proxy-groups:
+  - name: AI
+    type: select
+    use:
+      - SubA
+    filter: "US|JP"
+  - name: DNS Relay
+    type: fallback
+    proxies:
+      - DNS Relay HK
+"#;
+        assert_eq!(
+            mihomo_group_source_binding(yaml, "AI"),
+            (false, vec!["SubA".to_string()])
+        );
+
+        let to_b = replace_mihomo_group_source(yaml, "AI", Some("SubB")).unwrap();
+        assert_eq!(
+            mihomo_group_source_binding(&to_b, "AI"),
+            (false, vec!["SubB".to_string()])
+        );
+        assert!(to_b.contains("filter: \"US|JP\""), "filter must be preserved:\n{to_b}");
+        assert!(to_b.contains("DNS Relay"), "other groups must remain intact");
+
+        let to_all = replace_mihomo_group_source(&to_b, "AI", None).unwrap();
+        assert_eq!(
+            mihomo_group_source_binding(&to_all, "AI"),
+            (true, Vec::new())
+        );
+        assert!(to_all.contains("include-all-proxies: true"));
+        assert!(!to_all.contains("- SubB"));
+
+        // Non-select group must be rejected
+        assert!(replace_mihomo_group_source(yaml, "DNS Relay", Some("SubA")).is_err());
     }
 }

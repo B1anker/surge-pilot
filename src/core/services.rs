@@ -98,7 +98,7 @@ struct MihomoRoutingAdapter;
 
 impl RoutingPort for MihomoRoutingAdapter {
     fn is_ready(&self) -> bool {
-        surge::has_surge_cli()
+        surge::mihomo::is_api_reachable()
     }
 
     fn list_policy_groups(&self) -> Vec<PolicyGroup> {
@@ -114,7 +114,7 @@ impl RoutingPort for MihomoRoutingAdapter {
     }
 
     fn test_policy_latency(&self, policy_name: &str) -> Result<String, String> {
-        surge::mihomo::test_policy_group_latency(policy_name)
+        surge::mihomo::test_single_policy_latency(policy_name)
     }
 
     fn explain_domain(&self, domain: &str) -> Result<RouteExplain, String> {

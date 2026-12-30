@@ -373,9 +373,9 @@ impl SurgePilotApp {
                             app.backups_panel.ensure_diff_loaded(&sel, &prof);
                         }
                         let reload_txt = if summary.reloaded_surge {
-                            "并已重载 Surge"
+                            format!("并已重载 {}", Self::services(cx).capabilities.backend_name)
                         } else {
-                            "（离线未重载）"
+                            "（离线未重载）".to_string()
                         };
                         app.set_status(
                             format!(

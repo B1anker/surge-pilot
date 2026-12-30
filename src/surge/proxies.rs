@@ -112,7 +112,15 @@ pub fn mask_proxy_params(params: &str) -> String {
                 let kl = k.trim().to_ascii_lowercase();
                 if matches!(
                     kl.as_str(),
-                    "password" | "passwd" | "obfs-password" | "psk" | "secret" | "token" | "username"
+                    "password"
+                        | "passwd"
+                        | "obfs-password"
+                        | "psk"
+                        | "secret"
+                        | "token"
+                        | "username"
+                        | "uuid"
+                        | "private-key"
                 ) {
                     return format!("{}=***", k.trim());
                 }
@@ -430,9 +438,13 @@ pub fn promote_group_member_in_text(
     Ok(out)
 }
 
-/// Fetches non-local subscription proxies from Surge's expanded `[Proxy]` section.
+/// Fetches non-local subscription proxies from Surge's expanded `[Proxy]` section
+/// or mihomo's cached `proxy-providers` YAML files.
 pub fn fetch_subscription_proxies(local_names: &[String]) -> Vec<SubscriptionProxyItem> {
-    if is_mihomo_backend() || !has_surge_cli() {
+    if is_mihomo_backend() {
+        return super::mihomo::fetch_subscription_proxies(local_names);
+    }
+    if !has_surge_cli() {
         return Vec::new();
     }
     let Ok(output) = Command::new(SURGE_CLI_PATH)
@@ -496,7 +508,17 @@ pub fn resolve_server_to_ipv4(server: &str) -> Result<String, String> {
         return Ok(clean.to_string());
     }
     let mut target = clean.to_string();
-    if !is_mihomo_backend() && has_surge_cli() {
+    if is_mihomo_backend() {
+        for _ in 0..4 {
+            let Some(mapped) = super::mihomo::lookup_host_alias(&target) else {
+                break;
+            };
+            if mapped.parse::<IpAddr>().is_ok() {
+                return Ok(mapped);
+            }
+            target = mapped;
+        }
+    } else if has_surge_cli() {
         if let Ok(out) = Command::new(SURGE_CLI_PATH)
             .args(["profile", "section", "get", "Host"])
             .output()
@@ -516,7 +538,7 @@ pub fn resolve_server_to_ipv4(server: &str) -> Result<String, String> {
             }
         }
     }
-    // Try direct UDP DNS query to 223.5.5.5 first (avoids Fake-IP 198.18.x.x from Surge TUN).
+    // Try direct UDP DNS query to 223.5.5.5 first (avoids Fake-IP 198.18.x.x from Surge/mihomo TUN).
     if let Ok((ips, _, _)) = crate::platform::query_udp_dns_a(
         "223.5.5.5",
         &target,
@@ -526,8 +548,17 @@ pub fn resolve_server_to_ipv4(server: &str) -> Result<String, String> {
             return Ok(ip);
         }
     }
-    // Fallback to Surge CLI dns lookup.
-    if !is_mihomo_backend() && has_surge_cli() {
+    // Fallback to mihomo `/dns/query` or Surge CLI dns lookup.
+    if is_mihomo_backend() {
+        if let Ok((ips, _)) = super::mihomo::query_dns_ips(&target) {
+            if let Some(ip) = ips
+                .into_iter()
+                .find(|ip| ip.parse::<IpAddr>().is_ok() && !ip.starts_with("198.18."))
+            {
+                return Ok(ip);
+            }
+        }
+    } else if has_surge_cli() {
         if let Ok(out) = Command::new(SURGE_CLI_PATH)
             .args(["dns", "lookup", &target])
             .output()
@@ -649,5 +680,18 @@ FINAL,Proxy
             Some(("10x".into(), true))
         );
         assert_eq!(extract_rate_badge("DNS Relay HK"), None);
+    }
+
+    #[test]
+    fn masks_uuid_and_private_key_in_proxy_params() {
+        let masked = mask_proxy_params(
+            "uuid=11111111-2222-3333-4444-555555555555, private-key=supersecretkey, tls=true, cipher=aes-128-gcm",
+        );
+        assert!(!masked.contains("11111111"));
+        assert!(!masked.contains("supersecretkey"));
+        assert!(masked.contains("uuid=***"));
+        assert!(masked.contains("private-key=***"));
+        assert!(masked.contains("tls=true"));
+        assert!(masked.contains("cipher=aes-128-gcm"));
     }
 }

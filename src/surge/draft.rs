@@ -3,12 +3,15 @@ mod publish;
 const OFF: &str = "# surge-pilot-disabled: ";
 const HOST_FILE: &str = "SurgePilot-Host.dconf";
 const SECRET_KEYS: &[&str] = &[
+    "auth-str",
     "obfs-password",
     "password",
     "passwd",
+    "private-key",
     "psk",
     "secret",
     "token",
+    "uuid",
 ];
 use std::io::{self, Write};
 
@@ -607,23 +610,66 @@ fn mask_credentials(line: &str) -> String {
                     || !(bytes[i - 1].is_ascii_alphanumeric()
                         || bytes[i - 1] == b'-'
                         || bytes[i - 1] == b'_');
-                let eq = i + key.len();
-                if before_ok && bytes.get(eq) == Some(&b'=') {
-                    hit = Some(eq);
-                    break;
+                let sep = i + key.len();
+                if before_ok && matches!(bytes.get(sep), Some(b'=' | b':')) {
+                    // For YAML `key: value`, require end-of-line or whitespace/quote after `:`
+                    // (avoid false-matching URLs or schemes like `token://`).
+                    if bytes[sep] == b':' {
+                        let next = bytes.get(sep + 1).copied();
+                        if matches!(next, None | Some(b' ' | b'\t')) {
+                            hit = Some((sep, b':'));
+                            break;
+                        }
+                    } else {
+                        hit = Some((sep, b'='));
+                        break;
+                    }
                 }
             }
         }
-        if let Some(eq) = hit {
-            let mut end = eq + 1;
-            while end < bytes.len() && bytes[end] != b',' && !bytes[end].is_ascii_whitespace() {
-                end += 1;
+        if let Some((sep, kind)) = hit {
+            if kind == b':' {
+                let mut val_start = sep + 1;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
+                let mut end = val_start;
+                if matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+                    let quote = bytes[val_start];
+                    end += 1;
+                    while end < bytes.len() && bytes[end] != quote {
+                        end += 1;
+                    }
+                    if end < bytes.len() {
+                        end += 1;
+                    }
+                } else {
+                    while end < bytes.len()
+                        && !matches!(bytes[end], b',' | b'}' | b']' | b'#')
+                        && !bytes[end].is_ascii_whitespace()
+                    {
+                        end += 1;
+                    }
+                }
+                out.push_str(&line[i..val_start]);
+                if end > val_start {
+                    out.push_str("***");
+                }
+                i = end;
+            } else {
+                let mut end = sep + 1;
+                while end < bytes.len()
+                    && bytes[end] != b','
+                    && !bytes[end].is_ascii_whitespace()
+                {
+                    end += 1;
+                }
+                out.push_str(&line[i..=sep]);
+                if end > sep + 1 {
+                    out.push_str("***");
+                }
+                i = end;
             }
-            out.push_str(&line[i..=eq]);
-            if end > eq + 1 {
-                out.push_str("***");
-            }
-            i = end;
         } else {
             let ch = line[i..].chars().next().unwrap();
             out.push(ch);

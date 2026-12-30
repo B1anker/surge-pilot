@@ -317,6 +317,26 @@ pub fn is_api_reachable_with(s: &MihomoSettings) -> bool {
     check_version_with(s).is_ok()
 }
 
+/// Reads the active outbound mode (`rule` / `global` / `direct`) from `GET /configs`.
+pub fn get_outbound_mode() -> Option<String> {
+    let s = load_settings();
+    let resp = http::request(
+        &s.api_url,
+        s.secret_opt(),
+        "GET",
+        "/configs",
+        None,
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().ok()?;
+    let mode = val.get("mode").and_then(|v| v.as_str())?.trim().to_ascii_lowercase();
+    matches!(mode.as_str(), "rule" | "global" | "direct").then_some(mode)
+}
+
 /// Reloads the active config file in the running mihomo instance via `PUT /configs?force=true`.
 pub fn reload_config(path: &Path) -> Result<(), String> {
     let s = load_settings();
@@ -533,6 +553,102 @@ pub fn test_policy_group_latency_with(
     } else {
         Ok(format!("测速完成 · 共 {} 节点 · 耗时 {elapsed_ms} ms", map.len()))
     }
+}
+
+/// Tests a single proxy node's latency via mihomo `GET /proxies/{name}/delay`.
+pub fn test_single_policy_latency(policy_name: &str) -> Result<String, String> {
+    let s = load_settings();
+    let path = format!(
+        "/proxies/{}/delay?url={}&timeout=4000",
+        http::encode_path_segment(policy_name),
+        http::encode_query_value(DEFAULT_DELAY_URL)
+    );
+    let resp = http::request(
+        &s.api_url,
+        s.secret_opt(),
+        "GET",
+        &path,
+        None,
+        Duration::from_secs(6),
+    )?;
+    if !(200..300).contains(&resp.status) {
+        let msg = resp.text();
+        let detail = serde_json::from_str::<serde_json::Value>(&msg)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+            .unwrap_or(msg);
+        return Err(if detail.trim().is_empty() {
+            format!("测速失败 (HTTP {})", resp.status)
+        } else {
+            detail.trim().to_string()
+        });
+    }
+    let val: serde_json::Value = resp.json()?;
+    if let Some(ms) = val.get("delay").and_then(|v| v.as_u64()).filter(|&m| m > 0) {
+        Ok(format!("{policy_name} · {ms} ms"))
+    } else {
+        Err("节点超时无响应".into())
+    }
+}
+
+/// Reads non-local subscription proxies from local cached mihomo `proxy-providers` YAML files
+/// so users can clone and IP-pin any subscription node into `proxies:` on Windows.
+pub fn fetch_subscription_proxies(local_names: &[String]) -> Vec<super::proxies::SubscriptionProxyItem> {
+    let s = load_settings();
+    let Ok(yaml_text) = fs::read_to_string(s.config_path()) else {
+        return Vec::new();
+    };
+    let providers = yaml::extract_providers(&yaml_text);
+    let base_dir = s.config_dir_path();
+    let mut seen: HashSet<String> = local_names
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    let mut out = Vec::new();
+
+    for prov in providers.into_iter().filter(|p| p.is_proxy) {
+        let Some(rel) = prov.path.as_deref() else {
+            continue;
+        };
+        let path = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            base_dir.join(rel.trim_start_matches("./").trim_start_matches(".\\"))
+        };
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for node in yaml::parse_mihomo_local_proxies(&content) {
+            if seen.insert(node.name.to_ascii_lowercase()) {
+                out.push(super::proxies::SubscriptionProxyItem {
+                    name: node.name,
+                    protocol: node.protocol,
+                    server: node.server,
+                    port: node.port,
+                    params: node.params,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Looks up a static host/IP mapping from mihomo's `hosts:` section for hostname-to-IP pinning.
+pub fn lookup_host_alias(host: &str) -> Option<String> {
+    let s = load_settings();
+    let yaml_text = fs::read_to_string(s.config_path()).ok()?;
+    let entries = yaml::parse_mihomo_hosts(&yaml_text);
+    let needle = host.trim().to_ascii_lowercase();
+    entries.into_iter().find_map(|e| {
+        if e.enabled
+            && !e.target.starts_with("server:")
+            && e.name.trim().eq_ignore_ascii_case(&needle)
+        {
+            Some(e.target)
+        } else {
+            None
+        }
+    })
 }
 
 /// Explains how mihomo routes a domain by querying `GET /rules` (falling back to local YAML)

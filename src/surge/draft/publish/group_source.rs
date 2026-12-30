@@ -139,14 +139,69 @@ impl SurgeWorkspace {
         Ok(())
     }
 
-    /// Switches a `select` policy group's subscription source (`policy-path` or `include-all-proxies`)
-    /// with backup, `surge-cli --check` validation, reload and automatic rollback on failure.
+    /// Switches a `select` policy group's subscription source (`policy-path` / `include-all-proxies`
+    /// on Surge, `use: [provider]` / `include-all-proxies` on mihomo) with backup, validation,
+    /// reload and automatic rollback on failure.
     pub fn set_policy_group_source(
         &mut self,
         group: &str,
         target: &GroupSourceTarget,
     ) -> Result<()> {
+        if self.draft.as_ref().is_some_and(Draft::is_mihomo) {
+            return self.set_mihomo_group_source(group, target);
+        }
         self.set_group_source_with(group, target, &Surge)
+    }
+
+    fn set_mihomo_group_source(
+        &mut self,
+        group: &str,
+        target: &GroupSourceTarget,
+    ) -> Result<()> {
+        if self.is_draft_mode || self.error.is_some() {
+            return Err("草稿或只读模式下不能切换订阅源".into());
+        }
+        let d = self.draft.as_mut().ok_or("缺少配置基线")?;
+        let (path, original) = d.main_profile().ok_or("缺少 mihomo 配置文件")?;
+        let path = path.to_path_buf();
+        let original = original.to_vec();
+        let prov = match target {
+            GroupSourceTarget::AllProxies => None,
+            GroupSourceTarget::PolicyPath(p) => Some(p.as_str()),
+        };
+        let next = mihomo::yaml::replace_mihomo_group_source(
+            std::str::from_utf8(&original).map_err(|_| "配置编码异常")?,
+            group,
+            prov,
+        )?;
+        let root = d.path.parent().ok_or("缺少备份目录")?.to_path_buf();
+        crate::platform::create_private_dir(&root, true).map_err(io_err)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(".lock"))
+            .map_err(io_err)?;
+        lock.try_lock().map_err(|_| "其他窗口正在应用配置")?;
+
+        if fs::read(&path).map_err(io_err)? != original {
+            return Err("当前 YAML 配置已被外部修改，请重新打开".into());
+        }
+        let backups = root.join("backups");
+        let _snap = create_backup_from_dir(path.parent().unwrap(), &backups, "切换策略组订阅源前")?;
+
+        atomic(&path, next.as_bytes())?;
+        if let Err(err) = mihomo::reload_config(&path) {
+            let restored = atomic(&path, &original).and_then(|_| mihomo::reload_config(&path));
+            if restored.is_err() {
+                self.error = Some("恢复未确认，已锁定编辑，请检查备份和 config.yaml".into());
+                return Err(format!("切换失败且无法确认恢复：{err}"));
+            }
+            return Err(format!("mihomo 重载失败，已恢复原配置：{err}"));
+        }
+        d.mihomo_template = Some(mihomo::yaml::parse_mihomo_rules_template(&next));
+        d.sources[0].1 = Some(next.into_bytes());
+        Ok(())
     }
 
     fn set_group_source_with(

@@ -248,7 +248,10 @@ impl SurgePilotApp {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.fg)
                                                 .child(if self.busy {
-                                                    "正在备份并发布到 Surge…".to_string()
+                                                    format!(
+                                                        "正在备份并发布到 {}…",
+                                                        Self::services(cx).capabilities.backend_name
+                                                    )
                                                 } else if is_draft_only {
                                                     format!("{total} 处草稿待保存")
                                                 } else {

@@ -235,9 +235,107 @@ fn inspect_zip(
     // Locate main profile: explicit selection -> manifest active_profile -> category -> heuristic.
     let mut candidates: Vec<&String> = files
         .keys()
-        .filter(|k| k.to_ascii_lowercase().ends_with(".conf"))
+        .filter(|k| !k.contains('/') && k.to_ascii_lowercase().ends_with(".conf"))
         .collect();
     candidates.sort();
+
+    // If the zip contains no Surge `.conf` profiles, support restoring a mihomo YAML export bundle
+    // (Windows -> Windows migration with config.yaml + local providers + policy group selections).
+    if candidates.is_empty() {
+        let mut yaml_candidates: Vec<&String> = files
+            .keys()
+            .filter(|k| {
+                !k.contains('/')
+                    && (k.to_ascii_lowercase().ends_with(".yaml")
+                        || k.to_ascii_lowercase().ends_with(".yml"))
+            })
+            .collect();
+        yaml_candidates.sort();
+        if !yaml_candidates.is_empty() {
+            let mut chosen_yaml: Option<String> = None;
+            if let Some(want) = selected_profile {
+                let want_clean = want.trim();
+                if let Some(found) = yaml_candidates.iter().find(|k| k.as_str() == want_clean) {
+                    chosen_yaml = Some((*found).clone());
+                }
+            }
+            if chosen_yaml.is_none() {
+                if let Some(m) = &manifest {
+                    let active = m.active_profile.trim();
+                    if !active.is_empty() {
+                        chosen_yaml = yaml_candidates
+                            .iter()
+                            .find(|k| {
+                                k.eq_ignore_ascii_case(&format!("{active}.yaml"))
+                                    || k.eq_ignore_ascii_case(&format!("{active}.yml"))
+                                    || k.strip_suffix(".yaml").is_some_and(|s| s.eq_ignore_ascii_case(active))
+                                    || k.strip_suffix(".yml").is_some_and(|s| s.eq_ignore_ascii_case(active))
+                            })
+                            .map(|s| (*s).clone());
+                    }
+                }
+            }
+            if chosen_yaml.is_none() {
+                chosen_yaml = yaml_candidates
+                    .iter()
+                    .find(|k| {
+                        k.eq_ignore_ascii_case("config.yaml")
+                            || k.eq_ignore_ascii_case("config.yml")
+                    })
+                    .or_else(|| yaml_candidates.first())
+                    .map(|s| (*s).clone());
+            }
+            let main_key = chosen_yaml.unwrap();
+            let main_text = files.get(&main_key).cloned().unwrap_or_default();
+            let mut plan = inspect_mihomo_yaml(
+                &main_text,
+                source_name.to_string(),
+                target_path,
+                config_dir,
+            )?;
+            plan.kind_label = "mihomo 导出配置包（.zip）".to_string();
+            plan.profile_name = Path::new(&main_key)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config")
+                .to_string();
+            plan.available_profiles = yaml_candidates.iter().map(|s| s.to_string()).collect();
+
+            let mut bundled_providers: Vec<(String, String)> = files
+                .iter()
+                .filter(|(k, _)| k.as_str() != main_key.as_str() && k.contains('/'))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            bundled_providers.sort_by(|a, b| a.0.cmp(&b.0));
+            if !bundled_providers.is_empty() {
+                plan.stats_lines
+                    .push(format!("附带本地 Provider / 规则集文件 {} 个", bundled_providers.len()));
+            }
+            plan.provider_files = bundled_providers;
+
+            if let Some(m) = &manifest {
+                plan.policy_group_selections = m.policy_group_selections.clone();
+                let mode = m.outbound_mode.trim();
+                if matches!(mode, "rule" | "global" | "direct") {
+                    plan.yaml_text =
+                        replace_top_level_value(&plan.yaml_text, "mode", &format!("mode: {mode}"));
+                }
+                plan.stats_lines.push(format!(
+                    "策略组选择恢复：{} 项 · 出站模式：{}",
+                    m.policy_group_selections.len(),
+                    if matches!(mode, "rule" | "global" | "direct") {
+                        mode
+                    } else {
+                        "rule"
+                    }
+                ));
+            }
+            if !info_line.is_empty() {
+                plan.stats_lines.insert(0, info_line);
+            }
+            return Ok(plan);
+        }
+    }
 
     let mut chosen: Option<String> = None;
     if let Some(want) = selected_profile {
@@ -887,14 +985,33 @@ fn read_zip_profiles<R: Read + Seek>(
             continue;
         }
         let base = if let Some(rest) = name.strip_prefix("profiles/") {
-            if rest.contains('/') { continue; } else { rest }
+            let parts: Vec<&str> = rest.split('/').collect();
+            match parts.as_slice() {
+                [_single] => rest,
+                [dir, _file]
+                    if matches!(
+                        dir.to_ascii_lowercase().as_str(),
+                        "providers" | "ruleset" | "rules"
+                    ) =>
+                {
+                    rest
+                }
+                _ => continue,
+            }
+        } else if name.contains('/') {
+            continue;
         } else {
             &name
         };
         let ext_ok = Path::new(base)
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "conf" | "dconf" | "list" | "txt" | "sgmodule"));
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "conf" | "dconf" | "list" | "txt" | "sgmodule" | "yaml" | "yml"
+                )
+            });
         if ext_ok {
             files.insert(base.to_string(), content);
         }

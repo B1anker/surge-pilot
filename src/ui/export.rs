@@ -334,30 +334,40 @@ impl SurgePilotApp {
         cx.notify();
 
         let bg = cx.background_executor().clone();
-        let backups_port = Self::services(cx).backups;
+        let services = Self::services(cx);
         let task = bg.spawn(async move {
             let res = apply_mihomo_import(&plan);
-            let backups = backups_port.list_backups();
-            let ws = if res.is_ok() {
-                Some(SurgeWorkspace::load())
+            let backups = services.backups.list_backups();
+            let (ws, ready, resources) = if res.is_ok() {
+                let ws = SurgeWorkspace::load();
+                let ready = services.routing.is_ready();
+                let resources = services
+                    .resources
+                    .fetch_resources(&ws.active_profile_name, &ws.groups);
+                (Some(ws), ready, Some(resources))
             } else {
-                None
+                (None, false, None)
             };
-            (res, backups, ws)
+            (res, backups, ws, ready, resources)
         });
 
         cx.spawn(async move |this, cx| {
-            let (res, backups, new_ws) = task.await;
+            let (res, backups, new_ws, ready, resources) = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.import_panel.importing = false;
                 app.backups = backups;
                 app.backups_panel.invalidate_caches();
                 match res {
                     Ok(summary) => {
+                        app.surge_cli_ready = ready;
                         if let Some(ws) = new_ws {
                             app.workspace = ws;
                             app.saved = app.workspace.clone();
                             app.rebuild_render_caches();
+                        }
+                        if let Some(list) = resources {
+                            app.external_resources = list;
+                            app.subs.invalidate_preview();
                         }
                         app.dns.reload_from_disk();
                         let precheck_note = if summary.prechecked {
@@ -550,6 +560,7 @@ impl SurgePilotApp {
             return None;
         }
 
+        let is_mihomo = Self::services(cx).capabilities.is_mihomo;
         let panel = &self.export_panel;
         let opts = &panel.opts;
         let selected = panel.plan.filtered(opts);
@@ -767,7 +778,14 @@ impl SurgePilotApp {
                                         .border_color(p.border)
                                         .text_color(p.fg_muted)
                                         .flex_shrink_0()
-                                        .child(item.category.label()),
+                                        .child(if is_mihomo
+                                            && item.category
+                                                == crate::surge::export::ExportFileCategory::SurgeMainProfile
+                                        {
+                                            "mihomo 主配置"
+                                        } else {
+                                            item.category.label()
+                                        }),
                                 ),
                         )
                         .child(
@@ -829,7 +847,11 @@ impl SurgePilotApp {
                                 div()
                                     .text_xs()
                                     .text_color(p.fg_muted)
-                                    .child("打包 SurgePilot 独立配置与 Surge 订阅配置，附带 manifest.json 与 RESTORE.md 恢复说明"),
+                                    .child(if is_mihomo {
+                                        "打包 mihomo 主配置与本地 Provider / 规则集，附带 manifest.json 与 RESTORE.md 恢复说明"
+                                    } else {
+                                        "打包 SurgePilot 独立配置与 Surge 订阅配置，附带 manifest.json 与 RESTORE.md 恢复说明"
+                                    }),
                             ),
                     )
                     .child(
@@ -855,24 +877,34 @@ impl SurgePilotApp {
                             .text_color(p.fg_secondary)
                             .child("导出范围"),
                     )
-                    .child(scope_row(
-                        "export-scope-surgepilot",
-                        opts.include_surgepilot,
-                        "SurgePilot 独立配置",
-                        "SurgePilot.dconf、SurgePilot-Host.dconf、SurgePilot.sgmodule",
-                        panel.plan.has_surgepilot(),
-                        cx,
-                        Box::new(|app, cx| {
-                            app.export_panel.opts.include_surgepilot =
-                                !app.export_panel.opts.include_surgepilot;
-                            cx.notify();
-                        }),
-                    ))
+                    .when(!is_mihomo || panel.plan.has_surgepilot(), |el| {
+                        el.child(scope_row(
+                            "export-scope-surgepilot",
+                            opts.include_surgepilot,
+                            "SurgePilot 独立配置",
+                            "SurgePilot.dconf、SurgePilot-Host.dconf、SurgePilot.sgmodule",
+                            panel.plan.has_surgepilot(),
+                            cx,
+                            Box::new(|app, cx| {
+                                app.export_panel.opts.include_surgepilot =
+                                    !app.export_panel.opts.include_surgepilot;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(scope_row(
                         "export-scope-surge",
                         opts.include_surge_profiles,
-                        "Surge 主配置与订阅文件",
-                        "主配置 .conf、策略引用与本地 .list（检测到远程订阅将记录在清单中）",
+                        if is_mihomo {
+                            "mihomo 主配置与本地 Provider"
+                        } else {
+                            "Surge 主配置与订阅文件"
+                        },
+                        if is_mihomo {
+                            "config.yaml、本地 providers / ruleset 文件（远程订阅将记录在清单中，支持另一台设备一键导入）"
+                        } else {
+                            "主配置 .conf、策略引用与本地 .list（检测到远程订阅将记录在清单中）"
+                        },
                         panel.plan.has_surge_profiles(),
                         cx,
                         Box::new(|app, cx| {

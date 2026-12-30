@@ -82,7 +82,10 @@ impl SurgePilotApp {
                         app.groups.expanded_nodes = Some(group_id.clone());
                         app.groups.expand_seq = app.groups.expand_seq.wrapping_add(1);
                         app.set_status(
-                            format!("已切换「{group_id}」的订阅源并重载 Surge"),
+                            format!(
+                                "已切换「{group_id}」的订阅源并重载 {}",
+                                crate::surge::backend_display_name()
+                            ),
                             false,
                             cx,
                         );

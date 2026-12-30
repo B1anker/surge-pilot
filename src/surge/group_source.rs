@@ -360,6 +360,97 @@ fn default_label_for_source(src: &str) -> String {
     }
 }
 
+/// Builds the deduplicated subscription source options for a mihomo `select` policy group.
+pub fn mihomo_group_source_options(
+    resources: &[ExternalResource],
+    group_name: &str,
+    yaml_text: &str,
+    privacy_mode: bool,
+) -> Vec<GroupSourceOption> {
+    let (include_all_current, current_providers) =
+        super::mihomo::yaml::mihomo_group_source_binding(yaml_text, group_name);
+
+    let mut out = Vec::new();
+    out.push(GroupSourceOption {
+        label: "全部节点（聚合所有订阅）".to_string(),
+        target: GroupSourceTarget::AllProxies,
+        badge: "include-all-proxies".to_string(),
+        detail: "包含 proxies 与所有 proxy-providers 节点".to_string(),
+        item_count: None,
+        is_current: include_all_current && current_providers.is_empty(),
+    });
+
+    let mut seen = HashSet::new();
+    for r in resources.iter().filter(|r| r.is_proxy_source()) {
+        let Some(prov_name) = r
+            .cli_key
+            .clone()
+            .or_else(|| r.id.strip_prefix("provider:").map(str::to_string))
+        else {
+            continue;
+        };
+        if prov_name.is_empty() || !seen.insert(prov_name.clone()) {
+            continue;
+        }
+        let label = if r.title.trim().is_empty() {
+            prov_name.clone()
+        } else {
+            r.title.clone()
+        };
+        let is_current = current_providers.len() == 1
+            && current_providers[0].eq_ignore_ascii_case(&prov_name);
+        out.push(GroupSourceOption {
+            label,
+            target: GroupSourceTarget::PolicyPath(prov_name.clone()),
+            badge: "proxy-provider".to_string(),
+            detail: r.display_source(privacy_mode),
+            item_count: r.item_count,
+            is_current,
+        });
+    }
+
+    for prov in super::mihomo::yaml::extract_providers(yaml_text)
+        .into_iter()
+        .filter(|p| p.is_proxy)
+    {
+        if prov.name.is_empty() || !seen.insert(prov.name.clone()) {
+            continue;
+        }
+        let detail = if let Some(ref url) = prov.url {
+            super::format_masked_source_url(url, privacy_mode)
+        } else if let Some(ref path) = prov.path {
+            path.clone()
+        } else {
+            format!("use: [{}]", prov.name)
+        };
+        let is_current = current_providers.len() == 1
+            && current_providers[0].eq_ignore_ascii_case(&prov.name);
+        out.push(GroupSourceOption {
+            label: prov.name.clone(),
+            target: GroupSourceTarget::PolicyPath(prov.name),
+            badge: "proxy-provider".to_string(),
+            detail,
+            item_count: None,
+            is_current,
+        });
+    }
+
+    for cur in &current_providers {
+        if !seen.contains(cur) {
+            out.push(GroupSourceOption {
+                label: cur.clone(),
+                target: GroupSourceTarget::PolicyPath(cur.clone()),
+                badge: "proxy-provider".to_string(),
+                detail: format!("use: [{cur}]"),
+                item_count: None,
+                is_current: current_providers.len() == 1,
+            });
+        }
+    }
+
+    out
+}
+
 /// Loads the active main profile from disk and builds source options for the picker UI.
 pub fn load_group_source_options(
     active_profile_name: &str,
@@ -367,6 +458,10 @@ pub fn load_group_source_options(
     resources: &[ExternalResource],
     privacy_mode: bool,
 ) -> Vec<GroupSourceOption> {
+    if super::is_mihomo_backend() {
+        let yaml_text = fs::read_to_string(super::mihomo::config_file_path()).unwrap_or_default();
+        return mihomo_group_source_options(resources, group_name, &yaml_text, privacy_mode);
+    }
     let profile_text = if active_profile_name.is_empty() {
         String::new()
     } else {
@@ -489,5 +584,40 @@ mod tests {
         let c_opts = group_source_options(&resources, "小飞象", &custom, true);
         assert_eq!(c_opts.len(), 4);
         assert!(c_opts[3].is_current);
+    }
+
+    #[test]
+    fn mihomo_options_mark_current_provider_and_all_proxies() {
+        let yaml = r#"proxy-providers:
+  SubA:
+    type: http
+    url: https://secret.example.com/sub?token=abc
+  SubB:
+    type: file
+    path: ./providers/sub-b.yaml
+
+proxy-groups:
+  - name: AI
+    type: select
+    use:
+      - SubA
+  - name: Proxy
+    type: select
+    include-all-proxies: true
+"#;
+        let opts_ai = mihomo_group_source_options(&[], "AI", yaml, true);
+        assert_eq!(opts_ai.len(), 3);
+        assert!(matches!(opts_ai[0].target, GroupSourceTarget::AllProxies));
+        assert!(!opts_ai[0].is_current);
+        assert_eq!(opts_ai[1].label, "SubA");
+        assert!(opts_ai[1].is_current);
+        assert!(!opts_ai[1].detail.contains("token=abc"));
+        assert_eq!(opts_ai[2].label, "SubB");
+        assert!(!opts_ai[2].is_current);
+
+        let opts_proxy = mihomo_group_source_options(&[], "Proxy", yaml, true);
+        assert!(opts_proxy[0].is_current);
+        assert!(!opts_proxy[1].is_current);
+        assert!(!opts_proxy[2].is_current);
     }
 }

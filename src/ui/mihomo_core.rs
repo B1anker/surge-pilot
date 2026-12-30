@@ -152,12 +152,31 @@ impl SurgePilotApp {
         s
     }
 
-    fn refresh_workspace_after_mihomo_action(&mut self) {
-        let ws = SurgeWorkspace::load();
-        self.saved = ws.clone();
-        self.workspace = ws;
-        self.rebuild_render_caches();
-        self.dns.reload_from_disk();
+    fn refresh_workspace_after_mihomo_action(&mut self, cx: &mut Context<Self>) {
+        let services = Self::services(cx);
+        let bg = cx.background_executor().clone();
+        let task = bg.spawn(async move {
+            let ws = SurgeWorkspace::load();
+            let ready = services.routing.is_ready();
+            let resources = services
+                .resources
+                .fetch_resources(&ws.active_profile_name, &ws.groups);
+            (ws, ready, resources)
+        });
+        cx.spawn(async move |this, cx| {
+            let (ws, ready, resources) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.surge_cli_ready = ready;
+                app.saved = ws.clone();
+                app.workspace = ws;
+                app.external_resources = resources;
+                app.subs.invalidate_preview();
+                app.rebuild_render_caches();
+                app.dns.reload_from_disk();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
 
@@ -187,13 +206,16 @@ impl SurgePilotApp {
                     Ok(ver) => {
                         app.mihomo_core_panel.core_running = true;
                         app.mihomo_core_panel.core_status_known = true;
+                        app.surge_cli_ready = true;
                         app.mihomo_core_panel.note = Some(format!(
                             "连接成功（{api_url}）：mihomo 版本 {ver}"
                         ));
                         app.mihomo_core_panel.error = None;
+                        app.refresh_workspace_after_mihomo_action(cx);
                         app.set_status(format!("已连接 mihomo 内核 {ver}"), false, cx);
                     }
                     Err(e) => {
+                        app.surge_cli_ready = false;
                         app.mihomo_core_panel.error = Some(format!(
                             "连接 {api_url} 失败：{e}\n如尚未启动独立内核，可打开上方「内核运行」开关。"
                         ));
@@ -235,9 +257,10 @@ impl SurgePilotApp {
                     Ok(msg) => {
                         app.mihomo_core_panel.core_running = true;
                         app.mihomo_core_panel.core_status_known = true;
+                        app.surge_cli_ready = true;
                         app.mihomo_core_panel.note = Some(format!("{msg} · API {}", mihomo::load_settings().api_url));
                         app.mihomo_core_panel.error = None;
-                        app.refresh_workspace_after_mihomo_action();
+                        app.refresh_workspace_after_mihomo_action(cx);
                         app.set_status("独立 mihomo 内核已启动并就绪", false, cx);
                     }
                     Err(e) => {
@@ -271,6 +294,7 @@ impl SurgePilotApp {
                     Ok(msg) => {
                         app.mihomo_core_panel.core_running = false;
                         app.mihomo_core_panel.core_status_known = true;
+                        app.surge_cli_ready = false;
                         app.mihomo_core_panel.note = Some(msg);
                         app.set_status("已发送停止指令（仅针对 Surge Pilot 托管的独立内核）", false, cx);
                     }

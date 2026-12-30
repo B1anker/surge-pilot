@@ -176,6 +176,17 @@ struct ManifestSubscription {
     value: String,
 }
 
+fn is_mihomo_exportable_filename(name: &str) -> bool {
+    if name.starts_with('.') || name.ends_with(".bak") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".list")
+        || lower.ends_with(".txt")
+}
+
 fn is_exportable_filename(name: &str) -> bool {
     if name.starts_with('.') || name.ends_with(".bak") {
         return false;
@@ -284,9 +295,141 @@ fn extract_subscriptions(source_file: &str, content: &str) -> Vec<ManifestSubscr
     out
 }
 
+fn extract_mihomo_subscriptions(source_file: &str, content: &str) -> Vec<ManifestSubscription> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for prov in super::mihomo::yaml::extract_providers(content) {
+        let Some(url) = prov.url else {
+            continue;
+        };
+        let u = url.trim();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            continue;
+        }
+        let kind = if prov.is_proxy {
+            "proxy_provider"
+        } else {
+            "rule_provider"
+        };
+        if seen.insert((kind, u.to_string())) {
+            out.push(ManifestSubscription {
+                source_file: source_file.to_string(),
+                kind,
+                value: u.to_string(),
+            });
+        }
+    }
+    out
+}
+
 pub fn build_export_plan(active_profile_name: &str) -> ExportPlan {
+    if super::is_mihomo_backend() {
+        let dir = super::mihomo::config_dir();
+        return build_mihomo_export_plan_in_dir(&dir, active_profile_name);
+    }
     let dir = surge_profiles_dir();
     build_export_plan_in_dir(&dir, active_profile_name)
+}
+
+pub(crate) fn build_mihomo_export_plan_in_dir(
+    config_dir: &Path,
+    active_profile_name: &str,
+) -> ExportPlan {
+    let mut items = Vec::new();
+    let mut subscription_count = 0usize;
+    let active_clean = active_profile_name
+        .trim()
+        .trim_end_matches(".yaml")
+        .trim_end_matches(".yml");
+
+    let is_main_yaml = |name: &str| -> bool {
+        if name.contains('/') {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".yaml") || lower.ends_with(".yml")) {
+            return false;
+        }
+        if !active_clean.is_empty() {
+            let stem = Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if stem.eq_ignore_ascii_case(active_clean) {
+                return true;
+            }
+        }
+        lower == "config.yaml" || lower == "config.yml"
+    };
+
+    if let Ok(entries) = fs::read_dir(config_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.is_file() {
+                if !is_mihomo_exportable_filename(name) {
+                    continue;
+                }
+                let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let category = if is_main_yaml(name) {
+                    ExportFileCategory::SurgeMainProfile
+                } else {
+                    ExportFileCategory::SurgeSubscriptionOrList
+                };
+                if let Ok(text) = fs::read_to_string(&path) {
+                    subscription_count += extract_mihomo_subscriptions(name, &text).len();
+                }
+                items.push(ExportPlanItem {
+                    file_name: name.to_string(),
+                    source_path: path,
+                    category,
+                    size_bytes,
+                });
+            } else if path.is_dir()
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "providers" | "ruleset" | "rules"
+                )
+            {
+                if let Ok(sub_entries) = fs::read_dir(&path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        if !sub_path.is_file() {
+                            continue;
+                        }
+                        let Some(sub_name) = sub_path.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        if !is_mihomo_exportable_filename(sub_name) {
+                            continue;
+                        }
+                        let size_bytes = fs::metadata(&sub_path).map(|m| m.len()).unwrap_or(0);
+                        items.push(ExportPlanItem {
+                            file_name: format!("{name}/{sub_name}"),
+                            source_path: sub_path,
+                            category: ExportFileCategory::SurgeSubscriptionOrList,
+                            size_bytes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.category
+            .sort_order()
+            .cmp(&b.category.sort_order())
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+
+    ExportPlan {
+        active_profile_name: active_profile_name.to_string(),
+        items,
+        subscription_count,
+    }
 }
 
 pub(crate) fn build_export_plan_in_dir(
@@ -383,13 +526,33 @@ fn build_restore_readme(manifest: &ExportManifest) -> String {
     ));
     lines.push(String::new());
 
+    let is_mihomo_bundle = manifest.files.iter().any(|f| {
+        let lower = f.file_name.to_ascii_lowercase();
+        lower.ends_with(".yaml") || lower.ends_with(".yml")
+    });
+
     if manifest.redacted {
         lines.push("## 重要提示".to_string());
         lines.push(String::new());
-        lines.push(
+        lines.push(if is_mihomo_bundle {
+            "此导出包已对私有链接路径、查询参数与节点凭据进行打码处理，**请勿直接覆盖到 mihomo 配置目录**。"
+                .to_string()
+        } else {
             "此导出包已对私有链接路径、查询参数与节点凭据进行打码处理，**请勿直接覆盖到 Surge Profiles 目录**。"
+                .to_string()
+        });
+    } else if is_mihomo_bundle {
+        lines.push("## 在另一台 Windows / mihomo 设备上恢复".to_string());
+        lines.push(String::new());
+        lines.push(
+            "1. 打开 Surge Pilot，点击顶部「导入配置」，直接选择此 `.zip` 压缩包即可一键还原 `config.yaml`、本地 `providers/` 与策略组节点选择。"
                 .to_string(),
         );
+        lines.push(
+            "2. 如需手动恢复，可将 `profiles/` 目录下的文件复制到目标 mihomo 配置目录并重载内核。"
+                .to_string(),
+        );
+        lines.push("3. 此包包含私有订阅链接和节点凭据，请妥善保管，不要公开分享。".to_string());
     } else {
         lines.push("## 在另一台 Mac 上恢复".to_string());
         lines.push(String::new());
@@ -440,6 +603,19 @@ pub fn export_bundle_to_path(
     active_profile_name: &str,
     opts: &ExportOptions,
 ) -> Result<ExportSummary, String> {
+    if super::is_mihomo_backend() {
+        let config_dir = super::mihomo::config_dir();
+        let selections = collect_manual_group_selections(get_live_policy_groups());
+        let outbound_mode = super::mihomo::get_outbound_mode();
+        return export_mihomo_bundle_from_dir_with_runtime(
+            &config_dir,
+            dest_zip,
+            active_profile_name,
+            opts,
+            selections,
+            outbound_mode,
+        );
+    }
     let profiles_dir = surge_profiles_dir();
     let selections = collect_manual_group_selections(get_live_policy_groups());
     let outbound_mode = get_live_outbound_mode();
@@ -450,6 +626,54 @@ pub fn export_bundle_to_path(
         opts,
         selections,
         outbound_mode,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn export_mihomo_bundle_from_dir(
+    config_dir: &Path,
+    dest_zip: &Path,
+    active_profile_name: &str,
+    opts: &ExportOptions,
+    policy_group_selections: BTreeMap<String, String>,
+    outbound_mode: Option<String>,
+) -> Result<ExportSummary, String> {
+    export_mihomo_bundle_from_dir_with_runtime(
+        config_dir,
+        dest_zip,
+        active_profile_name,
+        opts,
+        policy_group_selections,
+        outbound_mode,
+    )
+}
+
+fn export_mihomo_bundle_from_dir_with_runtime(
+    config_dir: &Path,
+    dest_zip: &Path,
+    active_profile_name: &str,
+    opts: &ExportOptions,
+    policy_group_selections: BTreeMap<String, String>,
+    outbound_mode: Option<String>,
+) -> Result<ExportSummary, String> {
+    if !opts.include_surgepilot && !opts.include_surge_profiles {
+        return Err("请至少选择一类要导出的配置".to_string());
+    }
+    if !config_dir.is_dir() {
+        return Err(format!(
+            "未找到 mihomo 配置目录：{}",
+            config_dir.display()
+        ));
+    }
+    let plan = build_mihomo_export_plan_in_dir(config_dir, active_profile_name);
+    write_export_bundle_from_plan(
+        plan,
+        dest_zip,
+        active_profile_name,
+        opts,
+        policy_group_selections,
+        outbound_mode,
+        true,
     )
 }
 
@@ -489,6 +713,26 @@ fn export_bundle_from_dir_with_runtime(
     }
 
     let plan = build_export_plan_in_dir(profiles_dir, active_profile_name);
+    write_export_bundle_from_plan(
+        plan,
+        dest_zip,
+        active_profile_name,
+        opts,
+        policy_group_selections,
+        outbound_mode,
+        false,
+    )
+}
+
+fn write_export_bundle_from_plan(
+    plan: ExportPlan,
+    dest_zip: &Path,
+    active_profile_name: &str,
+    opts: &ExportOptions,
+    policy_group_selections: BTreeMap<String, String>,
+    outbound_mode: Option<String>,
+    is_mihomo: bool,
+) -> Result<ExportSummary, String> {
     let selected = plan.filtered(opts);
     if selected.is_empty() {
         return Err("当前选项下没有可导出的配置文件".to_string());
@@ -504,7 +748,12 @@ fn export_bundle_from_dir_with_runtime(
             .map_err(|e| format!("读取 {} 失败: {e}", item.file_name))?;
         let text = String::from_utf8_lossy(&raw_bytes);
 
-        for mut sub in extract_subscriptions(&item.file_name, &text) {
+        let extracted = if is_mihomo {
+            extract_mihomo_subscriptions(&item.file_name, &text)
+        } else {
+            extract_subscriptions(&item.file_name, &text)
+        };
+        for mut sub in extracted {
             if opts.redact_secrets {
                 sub.value = mask_config(&sub.value).trim_end().to_string();
             }
@@ -1314,7 +1563,7 @@ fn collect_manual_group_selections(groups: Vec<PolicyGroup>) -> BTreeMap<String,
 fn sanitize_outbound_mode(raw: &str) -> Option<String> {
     let m = raw.trim().to_ascii_lowercase();
     match m.as_str() {
-        "rule" | "direct" | "proxy" => Some(m),
+        "rule" | "direct" | "proxy" | "global" => Some(m),
         _ => None,
     }
 }
@@ -2121,6 +2370,113 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dst_profiles.path().join(cjk_name)).unwrap(),
             "legacy-utf8"
+        );
+    }
+
+    #[test]
+    fn mihomo_export_and_redaction_and_roundtrip_zip_import() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+
+        fs::create_dir_all(cfg_dir.path().join("providers")).unwrap();
+        let yaml = r#"mixed-port: 7890
+mode: rule
+secret: "top-api-secret"
+proxies:
+  - name: "Home HK"
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: my-raw-password
+proxy-providers:
+  SubA:
+    type: http
+    url: https://airport.example.com/api/v1/subscribe?token=secret999
+    path: ./providers/sub-a.yaml
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - Home HK
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+        let local_provider = "proxies:\n  - { name: P1, type: ss, server: 203.0.113.2, port: 8388, password: prov-secret }\n";
+        fs::write(cfg_dir.path().join("config.yaml"), yaml).unwrap();
+        fs::write(cfg_dir.path().join("providers").join("local.yaml"), local_provider).unwrap();
+        // Non-config files (binaries / logs) must not be packed.
+        fs::write(cfg_dir.path().join("geoip.metadb"), b"\x00\x01\x02").unwrap();
+
+        let plan = build_mihomo_export_plan_in_dir(cfg_dir.path(), "config");
+        let names: Vec<&str> = plan.items.iter().map(|i| i.file_name.as_str()).collect();
+        assert_eq!(names, vec!["config.yaml", "providers/local.yaml"]);
+        assert_eq!(plan.subscription_count, 1);
+
+        // 1. Unredacted export -> round-trip into mihomo zip importer
+        let raw_zip = out_dir.path().join("mihomo-raw.zip");
+        let mut sels = BTreeMap::new();
+        sels.insert("Proxy".to_string(), "Home HK".to_string());
+        let summary = export_mihomo_bundle_from_dir(
+            cfg_dir.path(),
+            &raw_zip,
+            "config",
+            &ExportOptions::default(),
+            sels,
+            Some("global".to_string()),
+        )
+        .unwrap();
+        assert_eq!(summary.file_count, 2);
+        assert!(!summary.redacted);
+
+        let target_yaml = dst_dir.path().join("config.yaml");
+        let imported = super::super::mihomo::import::inspect_mihomo_import_for(
+            &raw_zip,
+            &target_yaml,
+            dst_dir.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(imported.profile_name, "config");
+        assert!(imported.yaml_text.contains("mode: global"));
+        assert!(imported.yaml_text.contains("my-raw-password"));
+        assert_eq!(imported.policy_group_selections.get("Proxy").map(String::as_str), Some("Home HK"));
+        assert_eq!(imported.provider_files.len(), 1);
+        assert_eq!(imported.provider_files[0].0, "providers/local.yaml");
+
+        // 2. Redacted export -> masks YAML password/uuid/secret/URL and is rejected for import
+        let redacted_zip = out_dir.path().join("mihomo-redacted.zip");
+        export_mihomo_bundle_from_dir(
+            cfg_dir.path(),
+            &redacted_zip,
+            "config",
+            &ExportOptions {
+                redact_secrets: true,
+                ..ExportOptions::default()
+            },
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut archive = open_zip_archive(&redacted_zip).unwrap();
+        let cfg_text = String::from_utf8(read_zip_entry_exact(&mut archive, "profiles/config.yaml").unwrap()).unwrap();
+        let prov_text = String::from_utf8(read_zip_entry_exact(&mut archive, "profiles/providers/local.yaml").unwrap()).unwrap();
+        assert!(!cfg_text.contains("top-api-secret"), "secret leaked: {cfg_text}");
+        assert!(!cfg_text.contains("11111111"), "uuid leaked: {cfg_text}");
+        assert!(!cfg_text.contains("my-raw-password"), "password leaked: {cfg_text}");
+        assert!(!cfg_text.contains("secret999"), "subscription token leaked: {cfg_text}");
+        assert!(!prov_text.contains("prov-secret"), "provider inline password leaked: {prov_text}");
+
+        assert!(
+            super::super::mihomo::import::inspect_mihomo_import_for(
+                &redacted_zip,
+                &target_yaml,
+                dst_dir.path(),
+                None,
+            )
+            .is_err()
         );
     }
 }

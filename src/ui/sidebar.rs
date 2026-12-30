@@ -563,11 +563,19 @@ impl SurgePilotApp {
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.fg)
-                                                .child(if self.surge_cli_ready {
-                                                    "Surge CLI 已连接"
-                                                } else {
-                                                    "离线模式"
-                                                }),
+                                                .child(
+                                                    if Self::services(cx).capabilities.is_mihomo {
+                                                        if self.surge_cli_ready {
+                                                            "mihomo API 已连接"
+                                                        } else {
+                                                            "mihomo 未连接"
+                                                        }
+                                                    } else if self.surge_cli_ready {
+                                                        "Surge CLI 已连接"
+                                                    } else {
+                                                        "离线模式"
+                                                    },
+                                                ),
                                         ),
                                 )
                                 .child(

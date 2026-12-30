@@ -6,7 +6,8 @@ use crate::surge::proxies::{
 };
 
 impl SurgeWorkspace {
-    /// Returns all local static proxy entries written directly in the main profile's `[Proxy]` section.
+    /// Returns all local static proxy entries written directly in the main profile's
+    /// `[Proxy]` section (Surge) or `proxies:` section (mihomo).
     pub fn local_proxy_nodes(&self) -> Vec<LocalProxyNode> {
         let Some(d) = self.draft.as_ref() else {
             return Vec::new();
@@ -14,18 +15,28 @@ impl SurgeWorkspace {
         let Some((_, bytes)) = d.main_profile() else {
             return Vec::new();
         };
-        std::str::from_utf8(bytes)
-            .map(parse_local_proxies)
-            .unwrap_or_default()
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Vec::new();
+        };
+        if d.is_mihomo() {
+            mihomo::yaml::parse_mihomo_local_proxies(text)
+        } else {
+            parse_local_proxies(text)
+        }
     }
 
-    /// Creates or updates a local static proxy entry in the main profile's `[Proxy]` section
-    /// with lock, backup, `surge-cli --check`, reload, and automatic rollback on failure.
+    /// Creates or updates a local static proxy entry with lock, backup, validation,
+    /// reload, and automatic rollback on failure (supports both Surge and mihomo).
     pub fn save_local_proxy(
         &mut self,
         old_name: Option<&str>,
         edit: &LocalProxyEdit,
     ) -> Result<()> {
+        if self.draft.as_ref().is_some_and(Draft::is_mihomo) {
+            return self.apply_mihomo_profile_transform("修改本地静态节点前", |text| {
+                mihomo::yaml::upsert_mihomo_local_proxy(text, old_name, edit)
+            });
+        }
         self.apply_main_profile_transform(
             "修改本地静态节点前",
             |text| upsert_local_proxy_in_text(text, old_name, edit),
@@ -33,8 +44,13 @@ impl SurgeWorkspace {
         )
     }
 
-    /// Deletes a local static proxy entry from `[Proxy]` with backup, validation, and rollback.
+    /// Deletes a local static proxy entry with backup, validation, and rollback.
     pub fn delete_local_proxy(&mut self, name: &str) -> Result<()> {
+        if self.draft.as_ref().is_some_and(Draft::is_mihomo) {
+            return self.apply_mihomo_profile_transform("删除本地静态节点前", |text| {
+                mihomo::yaml::delete_mihomo_local_proxy(text, name)
+            });
+        }
         self.apply_main_profile_transform(
             "删除本地静态节点前",
             |text| delete_local_proxy_in_text(text, name),
@@ -48,11 +64,63 @@ impl SurgeWorkspace {
         group_name: &str,
         member_name: &str,
     ) -> Result<()> {
+        if self.draft.as_ref().is_some_and(Draft::is_mihomo) {
+            return self.apply_mihomo_profile_transform("调整策略组优先级前", |text| {
+                mihomo::yaml::promote_mihomo_group_member(text, group_name, member_name)
+            });
+        }
         self.apply_main_profile_transform(
             "调整策略组优先级前",
             |text| promote_group_member_in_text(text, group_name, member_name),
             &Surge,
         )
+    }
+
+    fn apply_mihomo_profile_transform(
+        &mut self,
+        backup_note: &str,
+        transform: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<()> {
+        if self.is_draft_mode || self.error.is_some() {
+            return Err("草稿或只读模式下不能直接修改主配置".into());
+        }
+        let d = self.draft.as_mut().ok_or("缺少配置基线")?;
+        let (path, original) = d.main_profile().ok_or("缺少 mihomo 配置文件")?;
+        let path = path.to_path_buf();
+        let original = original.to_vec();
+        let original_text = std::str::from_utf8(&original).map_err(|_| "配置编码异常")?;
+        let next = transform(original_text)?;
+        if next.as_bytes() == original.as_slice() {
+            return Ok(());
+        }
+        let root = d.path.parent().ok_or("缺少备份目录")?.to_path_buf();
+        crate::platform::create_private_dir(&root, true).map_err(io_err)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(".lock"))
+            .map_err(io_err)?;
+        lock.try_lock().map_err(|_| "其他窗口正在应用配置")?;
+
+        if fs::read(&path).map_err(io_err)? != original {
+            return Err("当前 YAML 配置已被外部修改，请重新打开".into());
+        }
+        let backups = root.join("backups");
+        let _snap = create_backup_from_dir(path.parent().unwrap(), &backups, backup_note)?;
+
+        atomic(&path, next.as_bytes())?;
+        if let Err(err) = mihomo::reload_config(&path) {
+            let restored = atomic(&path, &original).and_then(|_| mihomo::reload_config(&path));
+            if restored.is_err() {
+                self.error = Some("恢复未确认，已锁定编辑，请检查备份和 config.yaml".into());
+                return Err(format!("保存失败且无法确认恢复：{err}"));
+            }
+            return Err(format!("mihomo 重载失败，已恢复原配置：{err}"));
+        }
+        d.mihomo_template = Some(mihomo::yaml::parse_mihomo_rules_template(&next));
+        d.sources[0].1 = Some(next.into_bytes());
+        Ok(())
     }
 
     fn apply_main_profile_transform(

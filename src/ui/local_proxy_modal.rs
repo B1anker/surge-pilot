@@ -62,10 +62,12 @@ impl LocalProxyModal {
             InputState::new(window, cx).placeholder("服务器 IP 或域名，例如 183.134.24.58")
         });
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("端口，如 443"));
-        let params_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 encrypt-method=aes-128-gcm, password=..., udp-relay=true")
-        });
+        let params_placeholder = if crate::surge::is_mihomo_backend() {
+            "例如 cipher=aes-128-gcm, password=..., udp=true"
+        } else {
+            "例如 encrypt-method=aes-128-gcm, password=..., udp-relay=true"
+        };
+        let params_input = cx.new(|cx| InputState::new(window, cx).placeholder(params_placeholder));
         let clone_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索订阅节点（如 纽约、香港、1x）…")
         });
@@ -376,9 +378,26 @@ impl Render for LocalProxyModal {
             "新增本地静态节点".to_string()
         };
 
+        let mut protocols: Vec<String> = if crate::surge::is_mihomo_backend() {
+            ["ss", "trojan", "vmess", "vless", "hysteria2", "socks5", "http", "snell"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            COMMON_PROTOCOLS.iter().map(|s| (*s).to_string()).collect()
+        };
+        if !self.protocol.trim().is_empty()
+            && !protocols
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&self.protocol))
+        {
+            protocols.push(self.protocol.clone());
+        }
+
         let proto_chips = h_flex().w_full().flex_wrap().gap_1p5().children(
-            COMMON_PROTOCOLS.iter().enumerate().map(|(i, &proto)| {
-                let active = self.protocol.eq_ignore_ascii_case(proto);
+            protocols.into_iter().enumerate().map(|(i, proto)| {
+                let active = self.protocol.eq_ignore_ascii_case(&proto);
+                let label = proto.to_ascii_uppercase();
                 h_flex()
                     .id(SharedString::from(format!("lp-proto-{i}")))
                     .test_support()
@@ -399,11 +418,11 @@ impl Render for LocalProxyModal {
                     .cursor_pointer()
                     .hover(move |s| s.border_color(p.accent).bg(p.accent_soft))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.protocol = proto.to_string();
+                        this.protocol = proto.clone();
                         this.error = None;
                         cx.notify();
                     }))
-                    .child(proto.to_ascii_uppercase())
+                    .child(label)
             }),
         );
 
@@ -905,7 +924,11 @@ impl Render for LocalProxyModal {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(p.fg_muted)
-                                    .child("写入主配置 [Proxy] 段，保存时自动备份并通过 surge-cli 校验重载"),
+                                    .child(if crate::surge::is_mihomo_backend() {
+                                        "写入主配置 proxies: 段，保存时自动备份并通过 mihomo API 校验重载"
+                                    } else {
+                                        "写入主配置 [Proxy] 段，保存时自动备份并通过 surge-cli 校验重载"
+                                    }),
                             ),
                     )
                     .child(
@@ -1193,7 +1216,10 @@ impl super::SurgePilotApp {
                             m.close(cx);
                         });
                         app.set_status(
-                            format!("已保存本地节点「{label}」（{endpoint}）并重载 Surge"),
+                            format!(
+                                "已保存本地节点「{label}」（{endpoint}）并重载 {}",
+                                crate::surge::backend_display_name()
+                            ),
                             false,
                             cx,
                         );
@@ -1252,7 +1278,14 @@ impl super::SurgePilotApp {
                             m.set_busy(false, cx);
                             m.close(cx);
                         });
-                        app.set_status(format!("已删除本地节点「{name}」并重载 Surge"), false, cx);
+                        app.set_status(
+                            format!(
+                                "已删除本地节点「{name}」并重载 {}",
+                                crate::surge::backend_display_name()
+                            ),
+                            false,
+                            cx,
+                        );
                     }
                     Err(reason) => {
                         if candidate.error.is_some() {
@@ -1403,7 +1436,10 @@ impl super::SurgePilotApp {
                         app.saved.sync_subscription_baseline(&candidate);
                         app.saved.groups = candidate.groups.clone();
                         app.set_status(
-                            format!("已将「{member_name}」设为「{group_id}」首选并重载 Surge"),
+                            format!(
+                                "已将「{member_name}」设为「{group_id}」首选并重载 {}",
+                                crate::surge::backend_display_name()
+                            ),
                             false,
                             cx,
                         );

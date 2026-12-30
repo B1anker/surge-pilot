@@ -225,14 +225,14 @@ impl SurgePilotApp {
             None
         };
 
+        let is_mihomo = Self::services(cx).capabilities.is_mihomo;
         let local_proxies = self.workspace.local_proxy_nodes();
         let local_proxy_names: std::collections::HashSet<String> = local_proxies
             .iter()
             .map(|n| n.name.to_ascii_lowercase())
             .collect();
-        let can_edit_local_proxies = !crate::surge::is_mihomo_backend()
-            && !self.workspace.is_draft_mode
-            && self.workspace.error.is_none();
+        let can_edit_local_proxies =
+            !self.workspace.is_draft_mode && self.workspace.error.is_none();
 
         let cards: Vec<_> = self
             .workspace
@@ -791,9 +791,9 @@ impl SurgePilotApp {
             })
             .collect();
 
-        // Generic Local Static Proxies ([Proxy]) management section
-        let local_proxies_card: Option<AnyElement> = if !crate::surge::is_mihomo_backend()
-            && (!local_proxies.is_empty() || can_edit_local_proxies)
+        // Generic Local Static Proxies ([Proxy] on Surge, `proxies:` on mihomo) management section
+        let local_proxies_card: Option<AnyElement> = if !local_proxies.is_empty()
+            || can_edit_local_proxies
         {
             let rows: Vec<AnyElement> = local_proxies
                 .iter()
@@ -1013,7 +1013,11 @@ impl SurgePilotApp {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(p.fg_muted)
-                                            .child("管理主配置 [Proxy] 中的手写静态节点（自建服务器、固定 IP 或保底中继），支持从订阅节点一键克隆并固化纯 IP"),
+                                            .child(if is_mihomo {
+                                                "管理主配置 proxies: 中的手写静态节点（自建服务器、固定 IP 或保底中继），支持从订阅节点一键克隆并固化纯 IP"
+                                            } else {
+                                                "管理主配置 [Proxy] 中的手写静态节点（自建服务器、固定 IP 或保底中继），支持从订阅节点一键克隆并固化纯 IP"
+                                            }),
                                     ),
                             )
                             .when(can_edit_local_proxies, |el| {
@@ -1049,7 +1053,11 @@ impl SurgePilotApp {
                                 .text_center()
                                 .text_xs()
                                 .text_color(p.fg_muted)
-                                .child("主配置 [Proxy] 中暂无手写静态节点，点击右上角「新增节点」添加"),
+                                .child(if is_mihomo {
+                                    "主配置 proxies: 中暂无手写静态节点，点击右上角「新增节点」添加"
+                                } else {
+                                    "主配置 [Proxy] 中暂无手写静态节点，点击右上角「新增节点」添加"
+                                }),
                         )
                     })
                     .when(!rows.is_empty(), |el| {

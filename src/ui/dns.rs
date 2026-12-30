@@ -746,7 +746,17 @@ impl SurgePilotApp {
                 }
                 self.dns.selected.clear();
                 self.dns.confirm = false;
-                self.set_status("已暂存 Host 草稿 · 按 ⌘S 备份并发布到 Surge", false, cx);
+                let shortcut = if cfg!(target_os = "macos") {
+                    "⌘S"
+                } else {
+                    "Ctrl+S"
+                };
+                let backend = Self::services(cx).capabilities.backend_name;
+                self.set_status(
+                    format!("已暂存 Host 草稿 · 按 {shortcut} 备份并发布到 {backend}"),
+                    false,
+                    cx,
+                );
             }
             Err(e) => self.set_status(e, true, cx),
         }
