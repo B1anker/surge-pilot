@@ -27,6 +27,8 @@ pub struct UpdateInfo {
     pub tag: String,
     pub version: String,
     pub html_url: String,
+    pub published_at: String,
+    pub body: String,
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
@@ -178,6 +180,17 @@ fn parse_release_json_with(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let published_at = val
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.split('T').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_default();
+    let body = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let empty = Vec::new();
     let assets = val
         .get("assets")
@@ -220,6 +233,8 @@ fn parse_release_json_with(
         tag,
         version,
         html_url,
+        published_at,
+        body,
         asset_name: asset
             .get("name")
             .and_then(|n| n.as_str())

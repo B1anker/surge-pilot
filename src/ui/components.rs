@@ -60,7 +60,7 @@ pub fn notice_banner(
     text: impl Into<SharedString>,
     is_error: bool,
     p: Palette,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let base = div()
         .id(id)
         .test_support()

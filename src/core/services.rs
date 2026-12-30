@@ -314,6 +314,8 @@ mod tests {
                 tag: "v9.9.9".into(),
                 version: "9.9.9".into(),
                 html_url: "https://github.com/B1anker/surge-pilot/releases/tag/v9.9.9".into(),
+                published_at: "2026-12-30".into(),
+                body: "### Highlights\n- Faster updates\n".into(),
                 asset_name: "Surge-Pilot-9.9.9-macos-arm64.dmg".into(),
                 asset_url: "https://github.com/B1anker/surge-pilot/releases/download/v9.9.9/Surge-Pilot-9.9.9-macos-arm64.dmg".into(),
                 asset_size: 1024,
