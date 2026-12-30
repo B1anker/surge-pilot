@@ -1,6 +1,6 @@
 [package]
 name = "surge-pilot"
-version = "0.3.19"
+version = "0.3.20"
 edition = "2024"
 description = "Visual routing switcher & .sgmodule manager for Surge, built with gpui-kit"
 
