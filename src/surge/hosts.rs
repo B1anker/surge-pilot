@@ -202,7 +202,41 @@ impl Hosts {
         })
     }
 
+    pub fn local_sections(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            if e.remote || e.protected() {
+                continue;
+            }
+            if let Some(ref sec) = e.section {
+                if !out.iter().any(|s| s == sec) {
+                    out.push(sec.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn edit(&self, ids: &BTreeSet<usize>, edit: Edit) -> Res<String> {
+        self.edit_with_section(ids, edit, None)
+    }
+
+    pub fn edit_in_section(
+        &self,
+        ids: &BTreeSet<usize>,
+        edit: Edit,
+        target_section: Option<&str>,
+    ) -> Res<String> {
+        let cleaned = target_section.map(str::trim).filter(|s| !s.is_empty());
+        self.edit_with_section(ids, edit, Some(cleaned))
+    }
+
+    fn edit_with_section(
+        &self,
+        ids: &BTreeSet<usize>,
+        edit: Edit,
+        section_override: Option<Option<&str>>,
+    ) -> Res<String> {
         if self.mihomo_path.is_some() {
             return super::mihomo::yaml::edit_mihomo_hosts(&self.text, &self.entries, ids, edit);
         }
@@ -241,14 +275,117 @@ impl Hosts {
             {
                 return Err("已有同名记录或受保护域名".into());
             }
-            let pos = self
+            let new_line = format!("{name} = {target}");
+            if let Some(Some(sec)) = section_override {
+                let sec_entries: Vec<&Entry> = self
+                    .entries
+                    .iter()
+                    .filter(|e| !e.remote && e.section.as_deref() == Some(sec))
+                    .collect();
+                if let Some(last) = sec_entries.last() {
+                    let pos = sec_entries
+                        .iter()
+                        .filter(|e| e.name.starts_with("*.") && name.ends_with(&e.name[1..]))
+                        .map(|e| e.index)
+                        .min()
+                        .unwrap_or(last.index + 1);
+                    lines.insert(pos, new_line);
+                } else {
+                    if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                        lines.push(String::new());
+                    }
+                    lines.push(format!("# {sec}"));
+                    lines.push(new_line);
+                }
+            } else {
+                let pos = self
+                    .entries
+                    .iter()
+                    .filter(|e| !e.remote && e.name.starts_with("*.") && name.ends_with(&e.name[1..]))
+                    .map(|e| e.index)
+                    .min()
+                    .unwrap_or(lines.len());
+                if pos == lines.len()
+                    && section_override == Some(None)
+                    && lines.last().is_some_and(|l| !l.trim().is_empty())
+                    && self
+                        .entries
+                        .iter()
+                        .rev()
+                        .find(|e| !e.remote)
+                        .is_some_and(|e| e.section.is_some())
+                {
+                    lines.push(String::new());
+                    lines.push(new_line);
+                } else {
+                    lines.insert(pos, new_line);
+                }
+            }
+        } else if ids.len() == 1
+            && matches!(edit, Edit::Set(_, _))
+            && let Some(target_section) = section_override
+        {
+            let old_id = *ids.iter().next().unwrap();
+            let e = self
                 .entries
                 .iter()
-                .filter(|e| !e.remote && e.name.starts_with("*.") && name.ends_with(&e.name[1..]))
-                .map(|e| e.index)
-                .min()
-                .unwrap_or(lines.len());
-            lines.insert(pos, format!("{name} = {target}"));
+                .find(|e| !e.remote && e.index == old_id)
+                .ok_or("记录已变化")?;
+            if e.protected() {
+                return Err("MagicDNS 受保护".into());
+            }
+            let original = lines[old_id]
+                .strip_prefix(OFF)
+                .unwrap_or(&lines[old_id])
+                .to_owned();
+            let note = original
+                .split_once('#')
+                .map(|(_, s)| format!(" #{s}"))
+                .unwrap_or_default();
+            let updated_line = format!(
+                "{}{} = {target}{note}",
+                if e.enabled { "" } else { OFF },
+                e.name
+            );
+            if target_section == e.section.as_deref() {
+                lines[old_id] = updated_line;
+            } else {
+                lines.remove(old_id);
+                let adjust = |idx: usize| if idx > old_id { idx - 1 } else { idx };
+                if let Some(sec) = target_section {
+                    let sec_entries: Vec<&Entry> = self
+                        .entries
+                        .iter()
+                        .filter(|other| {
+                            !other.remote
+                                && other.index != old_id
+                                && other.section.as_deref() == Some(sec)
+                        })
+                        .collect();
+                    if let Some(last) = sec_entries.last() {
+                        let pos = sec_entries
+                            .iter()
+                            .filter(|other| {
+                                other.name.starts_with("*.") && e.name.ends_with(&other.name[1..])
+                            })
+                            .map(|other| adjust(other.index))
+                            .min()
+                            .unwrap_or(adjust(last.index) + 1);
+                        lines.insert(pos, updated_line);
+                    } else {
+                        if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                            lines.push(String::new());
+                        }
+                        lines.push(format!("# {sec}"));
+                        lines.push(updated_line);
+                    }
+                } else {
+                    if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                        lines.push(String::new());
+                    }
+                    lines.push(updated_line);
+                }
+            }
         } else {
             for id in ids.iter().rev() {
                 let e = self
@@ -1307,6 +1444,53 @@ jianying.com = server:223.5.5.5
         assert!(
             matches!(&tree[2], HostTreeItem::Group { title, entries, .. } if title == "阿里" && entries.len() == 2)
         );
+        assert_eq!(h.local_sections(), vec!["字节 / 剪映 / 抖音", "阿里"]);
+
+        // Insert a new domain directly into the ByteDance group.
+        let added = h
+            .edit_in_section(
+                &BTreeSet::new(),
+                Edit::Set("*.feishucdn.com".into(), "server:223.5.5.5".into()),
+                Some("字节 / 剪映 / 抖音"),
+            )
+            .unwrap();
+        let h2 = h.preview_with_text(added).unwrap();
+        let feishu = h2
+            .entries
+            .iter()
+            .find(|e| e.name == "*.feishucdn.com")
+            .unwrap();
+        assert_eq!(feishu.section.as_deref(), Some("字节 / 剪映 / 抖音"));
+
+        // Add an ungrouped domain at the bottom, then move it into the ByteDance group via edit.
+        let ungrouped = h2
+            .edit_in_section(
+                &BTreeSet::new(),
+                Edit::Set("*.bytednsdoc.com".into(), "server:223.5.5.5".into()),
+                None,
+            )
+            .unwrap();
+        let h3 = h2.preview_with_text(ungrouped).unwrap();
+        let doc = h3
+            .entries
+            .iter()
+            .find(|e| e.name == "*.bytednsdoc.com")
+            .unwrap();
+        assert_eq!(doc.section, None);
+        let moved = h3
+            .edit_in_section(
+                &BTreeSet::from([doc.index]),
+                Edit::Set(String::new(), "server:223.5.5.5".into()),
+                Some("字节 / 剪映 / 抖音"),
+            )
+            .unwrap();
+        let h4 = h3.preview_with_text(moved).unwrap();
+        let doc_moved = h4
+            .entries
+            .iter()
+            .find(|e| e.name == "*.bytednsdoc.com")
+            .unwrap();
+        assert_eq!(doc_moved.section.as_deref(), Some("字节 / 剪映 / 抖音"));
     }
 
     #[test]

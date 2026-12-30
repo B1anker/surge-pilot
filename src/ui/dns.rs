@@ -64,6 +64,7 @@ pub(super) struct Panel {
     // Dedicated Create / Edit Host Rule form state (decoupled from top search bar!)
     form_domain: Entity<InputState>,
     form_target: Entity<InputState>,
+    form_section: Option<String>,
     form_fixed: bool,
     form_error: Option<String>,
     form_delete_confirm: bool,
@@ -181,6 +182,7 @@ impl Panel {
                 drawer_mode: DnsDrawerMode::Diagnose,
                 form_domain,
                 form_target,
+                form_section: None,
                 form_fixed: false,
                 form_error: None,
                 form_delete_confirm: false,
@@ -327,9 +329,33 @@ impl SurgePilotApp {
     }
 
     pub(super) fn open_dns_create_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dns_create_drawer_in_section(None, None, window, cx);
+    }
+
+    pub(super) fn open_dns_create_drawer_in_section(
+        &mut self,
+        section: Option<String>,
+        default_target: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dns.remote = false;
         self.dns.drawer_mode = DnsDrawerMode::Create;
-        self.dns.form_fixed = false;
+        self.dns.form_section = section;
+        let (is_fixed, default_addr) = match default_target {
+            Some(ref t) if !t.trim().is_empty() => {
+                let fixed = !t.starts_with("server:");
+                (fixed, t.trim_start_matches("server:").to_string())
+            }
+            _ => (
+                false,
+                self.dns
+                    .selected_upstream_ip
+                    .clone()
+                    .unwrap_or_else(|| "223.5.5.5".to_string()),
+            ),
+        };
+        self.dns.form_fixed = is_fixed;
         self.dns.form_error = None;
         self.dns.form_delete_confirm = false;
         // Conveniently pre-fill domain if the user typed a domain-like filter in top search
@@ -342,13 +368,8 @@ impl SurgePilotApp {
         self.dns.form_domain.update(cx, |inp, cx| {
             inp.set_value(prefill_dom, window, cx);
         });
-        let default_dns = self
-            .dns
-            .selected_upstream_ip
-            .clone()
-            .unwrap_or_else(|| "223.5.5.5".to_string());
         self.dns.form_target.update(cx, |inp, cx| {
-            inp.set_value(default_dns, window, cx);
+            inp.set_value(default_addr, window, cx);
         });
         self.set_dns_drawer_open(true, cx);
         let h = self.dns.form_domain.read(cx).focus_handle(cx);
@@ -375,6 +396,7 @@ impl SurgePilotApp {
         let is_fixed = !entry.target.starts_with("server:");
         let addr = entry.target.trim_start_matches("server:").to_string();
         self.dns.drawer_mode = DnsDrawerMode::Edit(entry.index);
+        self.dns.form_section = entry.section.clone();
         self.dns.form_fixed = is_fixed;
         self.dns.form_error = None;
         self.dns.form_delete_confirm = false;
@@ -396,13 +418,42 @@ impl SurgePilotApp {
         success_msg: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.stage_host_with_ids_in_section(ids, edit, None, success_msg, cx)
+    }
+
+    fn stage_host_with_ids_in_section(
+        &mut self,
+        ids: &BTreeSet<usize>,
+        edit: Edit,
+        section: Option<Option<&str>>,
+        success_msg: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let Some(base) = self.dns.active_hosts().cloned() else {
             return Err("未加载本地 Host 配置".to_string());
         };
         let prev_text = base.text.clone();
-        let preview = base
-            .edit(ids, edit)
-            .and_then(|next| base.preview_with_text(next))?;
+        let next = match section {
+            Some(sec) => base.edit_in_section(ids, edit, sec)?,
+            None => base.edit(ids, edit)?,
+        };
+        let preview = base.preview_with_text(next)?;
+        if let Some(Some(sec)) = section {
+            let local_entries: Vec<Entry> = preview
+                .entries
+                .iter()
+                .filter(|e| !e.remote)
+                .cloned()
+                .collect();
+            for item in group_host_entries(&local_entries) {
+                if let HostTreeItem::Group { key, title, .. } = item {
+                    if title == sec {
+                        self.dns.expanded_groups.insert(key.clone());
+                        self.dns.fully_expanded_groups.insert(key);
+                    }
+                }
+            }
+        }
         if self.dns.data.as_ref().ok().map(|d| &d.text) == Some(&preview.text) {
             self.dns.staged = None;
         } else {
@@ -443,9 +494,11 @@ impl SurgePilotApp {
                     return;
                 }
                 let empty = BTreeSet::new();
-                match self.stage_host_with_ids(
+                let target_sec = self.dns.form_section.clone();
+                match self.stage_host_with_ids_in_section(
                     &empty,
                     Edit::Set(raw_domain.clone(), target.clone()),
+                    Some(target_sec.as_deref()),
                     format!("已添加本地 Host 草稿：{raw_domain} = {target} · 按 ⌘S 发布"),
                     cx,
                 ) {
@@ -464,13 +517,23 @@ impl SurgePilotApp {
             }
             DnsDrawerMode::Edit(entry_id) => {
                 let ids = BTreeSet::from([entry_id]);
-                match self.stage_host_with_ids(
+                let target_sec = self.dns.form_section.clone();
+                match self.stage_host_with_ids_in_section(
                     &ids,
                     Edit::Set(String::new(), target.clone()),
+                    Some(target_sec.as_deref()),
                     format!("已更新 Host 草稿：{raw_domain} = {target} · 按 ⌘S 发布"),
                     cx,
                 ) {
                     Ok(()) => {
+                        if let Some(new_id) = self.dns.active_hosts().and_then(|h| {
+                            h.entries
+                                .iter()
+                                .find(|e| !e.remote && e.name.eq_ignore_ascii_case(&raw_domain))
+                                .map(|e| e.index)
+                        }) {
+                            self.dns.drawer_mode = DnsDrawerMode::Edit(new_id);
+                        }
                         self.dns.form_error = None;
                         cx.notify();
                     }
@@ -924,7 +987,7 @@ impl SurgePilotApp {
             )
             .child(
                 div()
-                    .w(px(64.))
+                    .w(px(86.))
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
@@ -1036,8 +1099,80 @@ impl SurgePilotApp {
             } else {
                 format!("server:{raw_target}")
             };
-            e.target == cur_target
+            e.target == cur_target && e.section == d.form_section
         });
+        let available_sections = d
+            .active_hosts()
+            .map(Hosts::local_sections)
+            .unwrap_or_default();
+        let section_picker: Option<AnyElement> = if !available_sections.is_empty() {
+            let mut choices: Vec<(Option<String>, String)> =
+                vec![(None, "不分组（末尾）".to_string())];
+            for sec in available_sections {
+                choices.push((Some(sec.clone()), sec));
+            }
+            Some(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.fg)
+                            .child("所属分组"),
+                    )
+                    .child(h_flex().w_full().flex_wrap().gap_1p5().children(
+                        choices.into_iter().enumerate().map(|(idx, (sec_opt, label))| {
+                            let active = d.form_section == sec_opt;
+                            let next_sec = sec_opt.clone();
+                            h_flex()
+                                .id(SharedString::from(format!("dns-form-sec-{idx}")))
+                                .test_support()
+                                .px_2()
+                                .py(px(4.))
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(if active {
+                                    p.accent
+                                } else {
+                                    p.border_strong
+                                })
+                                .bg(if active { p.accent_soft } else { p.canvas })
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .hover(move |s| s.border_color(p.accent).bg(p.accent_soft))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.dns.form_section = next_sec.clone();
+                                    app.dns.form_error = None;
+                                    cx.notify();
+                                }))
+                                .when(sec_opt.is_some(), |el| {
+                                    el.child(
+                                        Icon::new(IconName::Folder)
+                                            .size(px(11.))
+                                            .text_color(if active { p.accent } else { p.fg_muted }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active { p.accent } else { p.fg_secondary })
+                                        .child(label),
+                                )
+                        }),
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let has_wildcard = raw_domain.starts_with("*.");
 
         let header_title = if let Some(ref e) = editing_entry {
@@ -1425,6 +1560,8 @@ impl SurgePilotApp {
                                                 ),
                                         )
                                     })
+                                    // Section / Group Picker (for Surge local Host comment sections)
+                                    .children(section_picker)
                                     // Rule Type Cards
                                     .child(
                                         v_flex()
@@ -2761,6 +2898,8 @@ impl SurgePilotApp {
                         let key_toggle = key.clone();
                         let key_btn = key.clone();
                         let key_more = key.clone();
+                        let add_sec_title = title.clone();
+                        let add_sec_target = target.clone();
 
                         let mut child_rows: Vec<AnyElement> = Vec::new();
                         if is_expanded {
@@ -2992,11 +3131,54 @@ impl SurgePilotApp {
                                                 .child(addr),
                                         )
                                         .child(
-                                            div()
-                                                .w(px(64.))
+                                            h_flex()
+                                                .w(px(86.))
                                                 .flex_shrink_0()
-                                                .flex()
+                                                .items_center()
                                                 .justify_end()
+                                                .gap_1()
+                                                .when(!is_remote_group, |el| {
+                                                    let sec_title = add_sec_title.clone();
+                                                    let sec_target = add_sec_target.clone();
+                                                    el.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "grp-add-{g_idx}"
+                                                            )))
+                                                            .test_support()
+                                                            .w(px(22.))
+                                                            .h(px(22.))
+                                                            .rounded(px(6.))
+                                                            .bg(p.surface)
+                                                            .border_1()
+                                                            .border_color(p.border)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_color(p.fg_muted)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.text_color(p.accent)
+                                                                    .border_color(p.accent)
+                                                                    .bg(p.accent_soft)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |app, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    app.open_dns_create_drawer_in_section(
+                                                                        Some(sec_title.clone()),
+                                                                        Some(sec_target.clone()),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::Plus)
+                                                                    .size(px(11.)),
+                                                            ),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .id(SharedString::from(format!(
@@ -3834,7 +4016,7 @@ impl SurgePilotApp {
                             .child(div().flex_1().min_w_0().child("主机名 / 模式"))
                             .child(div().w(px(86.)).flex_shrink_0().child("类型"))
                             .child(div().w(px(136.)).flex_shrink_0().child("目标地址 / DNS"))
-                            .child(div().w(px(64.)).flex_shrink_0().text_right().child("操作")),
+                            .child(div().w(px(86.)).flex_shrink_0().text_right().child("操作")),
                     )
                     // 5. Scrollable Collapsible Tree Table
                     .child(
