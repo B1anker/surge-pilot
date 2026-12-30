@@ -40,7 +40,9 @@ impl EngineCapabilities {
 pub trait RoutingPort: Send + Sync {
     fn is_ready(&self) -> bool;
     fn list_policy_groups(&self) -> Vec<PolicyGroup>;
+    fn select_group_option(&self, group_name: &str, option: &str) -> Result<(), String>;
     fn test_group_latency(&self, group_name: &str) -> Result<String, String>;
+    fn test_policy_latency(&self, policy_name: &str) -> Result<String, String>;
     fn explain_domain(&self, domain: &str) -> Result<RouteExplain, String>;
 }
 

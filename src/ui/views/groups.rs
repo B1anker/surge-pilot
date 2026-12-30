@@ -225,6 +225,15 @@ impl SurgePilotApp {
             None
         };
 
+        let local_proxies = self.workspace.local_proxy_nodes();
+        let local_proxy_names: std::collections::HashSet<String> = local_proxies
+            .iter()
+            .map(|n| n.name.to_ascii_lowercase())
+            .collect();
+        let can_edit_local_proxies = !crate::surge::is_mihomo_backend()
+            && !self.workspace.is_draft_mode
+            && self.workspace.error.is_none();
+
         let cards: Vec<_> = self
             .workspace
             .groups
@@ -238,6 +247,7 @@ impl SurgePilotApp {
                     .filter(|r| r.enabled && r.group == g.id)
                     .count();
                 let is_expanded = self.groups.expanded_nodes.as_deref() == Some(g.id.as_str());
+                let show_all_nodes = self.groups.expanded_all_nodes.contains(&g.id);
                 let is_testing = self.groups.testing_id.as_deref() == Some(g.id.as_str());
                 let latency_info = self.groups.latency_results.get(&g.id).cloned();
                 let is_builtin = g.id == "DIRECT" || g.id == "REJECT";
@@ -255,27 +265,69 @@ impl SurgePilotApp {
 
                 let gid_filter = g.id.clone();
                 let gid_expand = g.id.clone();
+                let gid_expand_all = g.id.clone();
                 let gid_test = g.id.clone();
                 let gid_source = g.id.clone();
                 let is_select_group = g.kind.contains("手动选择")
                     || g.kind.to_ascii_lowercase().contains("select");
+                let is_fallback_group = g.kind.to_ascii_lowercase().contains("fallback")
+                    || g.kind.contains("故障转移");
+
+                let visible_limit = if show_all_nodes {
+                    g.options.len()
+                } else {
+                    36.min(g.options.len())
+                };
+                let hidden_nodes = g.options.len().saturating_sub(visible_limit);
 
                 let node_pills: Vec<_> = if is_expanded {
                     g.options
                         .iter()
-                        .take(36)
-                        .map(|opt| {
+                        .take(visible_limit)
+                        .enumerate()
+                        .map(|(opt_idx, opt)| {
                             let is_sel = *opt == g.selected_node;
+                            let is_switching = self
+                                .groups
+                                .switching_target
+                                .as_ref()
+                                .is_some_and(|(sg, so)| sg == &g.id && so == opt);
+                            let is_local_node =
+                                local_proxy_names.contains(&opt.to_ascii_lowercase());
+                            let rate_badge = crate::surge::proxies::extract_rate_badge(opt);
+                            let can_switch =
+                                is_select_group && !is_builtin && self.surge_cli_ready && !is_sel;
+                            let can_promote = is_fallback_group
+                                && opt_idx > 0
+                                && can_edit_local_proxies
+                                && !self.busy;
+
+                            let gid_switch = g.id.clone();
+                            let opt_switch = opt.clone();
+                            let opt_edit = opt.clone();
+                            let gid_promote = g.id.clone();
+                            let opt_promote = opt.clone();
+
                             h_flex()
+                                .id(SharedString::from(format!("grp-{idx}-opt-{opt_idx}")))
+                                .test_support()
                                 .px_2p5()
                                 .py_1()
                                 .rounded_lg()
                                 .border_1()
                                 .items_center()
-                                .gap_1()
-                                .border_color(if is_sel { p.success } else { p.border })
+                                .gap_1p5()
+                                .border_color(if is_sel {
+                                    p.success
+                                } else if is_switching {
+                                    p.accent
+                                } else {
+                                    p.border
+                                })
                                 .bg(if is_sel {
                                     p.success.opacity(0.13)
+                                } else if is_switching {
+                                    p.accent_soft
                                 } else {
                                     p.surface_subtle
                                 })
@@ -286,8 +338,113 @@ impl SurgePilotApp {
                                     FontWeight::NORMAL
                                 })
                                 .text_color(if is_sel { p.success } else { p.fg_secondary })
-                                .when(is_sel, |el| el.child(color_dot(p.success, px(5.))))
+                                .when(can_switch, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |s| {
+                                            s.border_color(p.accent)
+                                                .bg(p.accent_soft)
+                                                .text_color(p.fg)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_policy_group_node(
+                                                gid_switch.clone(),
+                                                opt_switch.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .when(is_switching, |el| {
+                                    el.child(spinning_icon(
+                                        SharedString::from(format!(
+                                            "grp-{idx}-opt-spin-{opt_idx}"
+                                        )),
+                                        px(10.5),
+                                        p.accent,
+                                    ))
+                                })
+                                .when(is_sel && !is_switching, |el| {
+                                    el.child(color_dot(p.success, px(5.)))
+                                })
                                 .child(opt.clone())
+                                .when_some(rate_badge, |el, (lbl, high)| {
+                                    if high {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(0.5))
+                                                .rounded_md()
+                                                .bg(p.warning.opacity(if p.is_dark {
+                                                    0.22
+                                                } else {
+                                                    0.15
+                                                }))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.warning)
+                                                .child(lbl),
+                                        )
+                                    } else {
+                                        el
+                                    }
+                                })
+                                .when(can_promote, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "grp-{idx}-promote-{opt_idx}"
+                                            )))
+                                            .test_support()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_md()
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border_strong)
+                                            .text_size(px(10.))
+                                            .text_color(p.fg_muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.border_color(p.accent).text_color(p.accent)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.promote_fallback_group_member(
+                                                    gid_promote.clone(),
+                                                    opt_promote.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("设为首选"),
+                                    )
+                                })
+                                .when(is_local_node && can_edit_local_proxies, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "grp-{idx}-edit-lp-{opt_idx}"
+                                            )))
+                                            .test_support()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_md()
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border_strong)
+                                            .text_size(px(10.))
+                                            .text_color(p.accent)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.border_color(p.accent).bg(p.accent_soft)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_edit_local_proxy_modal(
+                                                    &opt_edit, window, cx,
+                                                );
+                                            }))
+                                            .child("改 IP"),
+                                    )
+                                })
                         })
                         .collect()
                 } else {
@@ -577,6 +734,14 @@ impl SurgePilotApp {
                         ))
                     })
                     .when(is_expanded, |el| {
+                        let helper_hint = if is_select_group && !is_builtin && self.surge_cli_ready
+                        {
+                            Some("点击任意节点即可实时切换该策略组出口；橙色标签为高倍率节点")
+                        } else if is_fallback_group && can_edit_local_proxies {
+                            Some("Fallback 组按顺序自动容灾：可点「设为首选」调整优先级，或点「改 IP」修改本地静态节点")
+                        } else {
+                            None
+                        };
                         el.child(animated_panel(
                             SharedString::from(format!(
                                 "grp-drawer-{idx}-{}",
@@ -587,11 +752,314 @@ impl SurgePilotApp {
                                 .gap_2()
                                 .border_t_1()
                                 .border_color(p.border)
-                                .child(h_flex().flex_wrap().gap_1p5().children(node_pills)),
+                                .when_some(helper_hint, |v, hint| {
+                                    v.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.fg_muted)
+                                            .child(hint),
+                                    )
+                                })
+                                .child(h_flex().flex_wrap().gap_1p5().children(node_pills))
+                                .when(hidden_nodes > 0, |v| {
+                                    let gid_more = gid_expand_all.clone();
+                                    v.child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("grp-more-nodes-{idx}")))
+                                            .test_support()
+                                            .pt_1()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(11.5))
+                                            .text_color(p.accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.groups
+                                                    .expanded_all_nodes
+                                                    .insert(gid_more.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::Plus).size(px(11.)))
+                                            .child(format!(
+                                                "展开剩余 {hidden_nodes} 个节点（共 {} 个）",
+                                                g.options.len()
+                                            )),
+                                    )
+                                }),
                         ))
                     })
             })
             .collect();
+
+        // Generic Local Static Proxies ([Proxy]) management section
+        let local_proxies_card: Option<AnyElement> = if !crate::surge::is_mihomo_backend()
+            && (!local_proxies.is_empty() || can_edit_local_proxies)
+        {
+            let rows: Vec<AnyElement> = local_proxies
+                .iter()
+                .enumerate()
+                .map(|(lp_idx, node)| {
+                    let is_testing_lp =
+                        self.groups.testing_policy.as_deref() == Some(node.name.as_str());
+                    let lp_latency = self.groups.policy_latency_results.get(&node.name).cloned();
+                    let name_test = node.name.clone();
+                    let name_edit = node.name.clone();
+                    let masked = node.masked_params();
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2p5()
+                        .rounded_xl()
+                        .bg(p.surface_subtle)
+                        .border_1()
+                        .border_color(p.border)
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.fg)
+                                                .child(node.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(0.5))
+                                                .rounded_md()
+                                                .bg(p.accent_soft)
+                                                .font_family(mono.clone())
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.accent)
+                                                .child(node.protocol.to_ascii_uppercase()),
+                                        )
+                                        .when(node.is_ip_server(), |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(0.5))
+                                                    .rounded_md()
+                                                    .bg(p.success.opacity(if p.is_dark {
+                                                        0.16
+                                                    } else {
+                                                        0.10
+                                                    }))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.success)
+                                                    .child("纯 IP"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(px(11.5))
+                                                .text_color(p.fg_secondary)
+                                                .child(node.endpoint()),
+                                        )
+                                        .when_some(lp_latency, |el, lat| {
+                                            let err = lat.starts_with("测速失败");
+                                            let c = if err { p.danger } else { p.success };
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(0.5))
+                                                    .rounded_md()
+                                                    .bg(c.opacity(0.12))
+                                                    .text_size(px(10.5))
+                                                    .text_color(c)
+                                                    .truncate()
+                                                    .child(lat),
+                                            )
+                                        }),
+                                )
+                                .when(!masked.is_empty(), |v| {
+                                    v.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(p.fg_muted)
+                                            .truncate()
+                                            .child(masked),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .when(self.surge_cli_ready, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("lp-row-test-{lp_idx}")))
+                                            .test_support()
+                                            .px_2p5()
+                                            .h_7()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(p.border_strong)
+                                            .bg(p.surface)
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(p.fg_secondary)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(p.surface_hover).border_color(p.accent)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.test_single_local_proxy(
+                                                    name_test.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .when(is_testing_lp, |e| {
+                                                e.child(spinning_icon(
+                                                    SharedString::from(format!(
+                                                        "lp-row-spin-{lp_idx}"
+                                                    )),
+                                                    px(11.),
+                                                    p.accent,
+                                                ))
+                                            })
+                                            .child(if is_testing_lp { "测速中" } else { "测速" }),
+                                    )
+                                })
+                                .when(can_edit_local_proxies, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("lp-row-edit-{lp_idx}")))
+                                            .test_support()
+                                            .px_2p5()
+                                            .h_7()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(p.accent.opacity(0.35))
+                                            .bg(p.accent_soft)
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.border_color(p.accent))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_edit_local_proxy_modal(
+                                                    &name_edit, window, cx,
+                                                );
+                                            }))
+                                            .child("编辑"),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            Some(
+                card(p)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.fg)
+                                                    .child("本地静态节点"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(p.surface_subtle)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .font_family(mono.clone())
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.fg_muted)
+                                                    .child(format!("{}", local_proxies.len())),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.fg_muted)
+                                            .child("管理主配置 [Proxy] 中的手写静态节点（自建服务器、固定 IP 或保底中继），支持从订阅节点一键克隆并固化纯 IP"),
+                                    ),
+                            )
+                            .when(can_edit_local_proxies, |el| {
+                                el.child(
+                                    h_flex()
+                                        .id("lp-add-new-btn")
+                                        .test_support()
+                                        .px_3()
+                                        .h_8()
+                                        .rounded_lg()
+                                        .bg(p.primary_bg())
+                                        .text_color(p.accent_fg)
+                                        .shadow(p.accent_shadows())
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.primary_bg_hover()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_create_local_proxy_modal(window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(12.)))
+                                        .child("新增节点"),
+                                )
+                            }),
+                    )
+                    .when(rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .py_4()
+                                .text_center()
+                                .text_xs()
+                                .text_color(p.fg_muted)
+                                .child("主配置 [Proxy] 中暂无手写静态节点，点击右上角「新增节点」添加"),
+                        )
+                    })
+                    .when(!rows.is_empty(), |el| {
+                        el.child(v_flex().w_full().gap_2().children(rows))
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         div()
             .flex_1()
@@ -606,6 +1074,7 @@ impl SurgePilotApp {
                     .pb(px(88.))
                     .gap_3()
                     .children(overview_charts)
+                    .children(local_proxies_card)
                     .children(cards),
             )
     }

@@ -38,22 +38,32 @@ impl DiagnosticsState {
 
 pub(super) struct GroupsState {
     pub expanded_nodes: Option<String>,
+    pub expanded_all_nodes: HashSet<String>,
     pub expand_seq: u64,
     pub source_modal: Option<String>,
     pub source_applying: bool,
+    pub switching_target: Option<(String, String)>,
     pub testing_id: Option<String>,
     pub latency_results: HashMap<String, String>,
+    pub testing_policy: Option<String>,
+    pub policy_latency_results: HashMap<String, String>,
+    pub local_proxy_applying: bool,
 }
 
 impl Default for GroupsState {
     fn default() -> Self {
         Self {
             expanded_nodes: None,
+            expanded_all_nodes: HashSet::new(),
             expand_seq: 0,
             source_modal: None,
             source_applying: false,
+            switching_target: None,
             testing_id: None,
             latency_results: HashMap::new(),
+            testing_policy: None,
+            policy_latency_results: HashMap::new(),
+            local_proxy_applying: false,
         }
     }
 }

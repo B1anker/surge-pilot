@@ -4,6 +4,7 @@ pub mod export;
 pub mod group_source;
 pub mod hosts;
 pub mod mihomo;
+pub mod proxies;
 pub mod resources;
 mod traffic;
 pub use traffic::*;
@@ -198,6 +199,58 @@ pub fn test_policy_group_latency(group_name: &str) -> Result<String, String> {
             "测速完成".to_string()
         };
         Ok(format!("{info} · 耗时 {elapsed_ms} ms"))
+    } else {
+        Err(if !stderr.is_empty() { stderr } else { stdout })
+    }
+}
+
+/// Switches the active node inside a `select` policy group.
+pub fn select_policy_group_option(group_name: &str, option: &str) -> Result<(), String> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::select_policy_group_option(group_name, option);
+    }
+    if !has_surge_cli() {
+        return Err("未找到 surge-cli".to_string());
+    }
+    let output = Command::new(SURGE_CLI_PATH)
+        .args(["policy-group", "set", group_name, option])
+        .output()
+        .map_err(|e| format!("切换节点失败: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Err(if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("无法切换策略组 {group_name} 的节点")
+        })
+    }
+}
+
+/// Tests a single proxy policy's latency via `surge-cli test-policy <name>`.
+pub fn test_single_policy_latency(policy_name: &str) -> Result<String, String> {
+    if mihomo::is_mihomo_backend() {
+        return mihomo::test_policy_group_latency(policy_name);
+    }
+    if !has_surge_cli() {
+        return Err("未找到 surge-cli".to_string());
+    }
+    let output = Command::new(SURGE_CLI_PATH)
+        .args(["test-policy", policy_name])
+        .output()
+        .map_err(|e| format!("测速失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        Ok(if !stdout.is_empty() {
+            stdout
+        } else {
+            "测速完成".to_string()
+        })
     } else {
         Err(if !stderr.is_empty() { stderr } else { stdout })
     }

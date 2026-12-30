@@ -77,8 +77,16 @@ impl RoutingPort for SurgeRoutingAdapter {
         surge::get_live_policy_groups()
     }
 
+    fn select_group_option(&self, group_name: &str, option: &str) -> Result<(), String> {
+        surge::select_policy_group_option(group_name, option)
+    }
+
     fn test_group_latency(&self, group_name: &str) -> Result<String, String> {
         surge::test_policy_group_latency(group_name)
+    }
+
+    fn test_policy_latency(&self, policy_name: &str) -> Result<String, String> {
+        surge::test_single_policy_latency(policy_name)
     }
 
     fn explain_domain(&self, domain: &str) -> Result<RouteExplain, String> {
@@ -97,8 +105,16 @@ impl RoutingPort for MihomoRoutingAdapter {
         surge::mihomo::get_live_policy_groups()
     }
 
+    fn select_group_option(&self, group_name: &str, option: &str) -> Result<(), String> {
+        surge::mihomo::select_policy_group_option(group_name, option)
+    }
+
     fn test_group_latency(&self, group_name: &str) -> Result<String, String> {
         surge::mihomo::test_policy_group_latency(group_name)
+    }
+
+    fn test_policy_latency(&self, policy_name: &str) -> Result<String, String> {
+        surge::mihomo::test_policy_group_latency(policy_name)
     }
 
     fn explain_domain(&self, domain: &str) -> Result<RouteExplain, String> {
@@ -276,8 +292,14 @@ mod tests {
         fn list_policy_groups(&self) -> Vec<PolicyGroup> {
             vec![]
         }
+        fn select_group_option(&self, _group_name: &str, _option: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn test_group_latency(&self, group_name: &str) -> Result<String, String> {
             Ok(format!("{group_name}: 18 ms"))
+        }
+        fn test_policy_latency(&self, policy_name: &str) -> Result<String, String> {
+            Ok(format!("{policy_name}: 18 ms"))
         }
         fn explain_domain(&self, domain: &str) -> Result<RouteExplain, String> {
             Ok(RouteExplain {

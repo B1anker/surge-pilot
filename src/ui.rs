@@ -3,6 +3,7 @@ mod backups;
 mod dns;
 mod export;
 mod group_source;
+mod local_proxy_modal;
 mod mihomo_core;
 mod routes;
 pub mod style;
@@ -194,6 +195,7 @@ pub struct SurgePilotApp {
     import_panel: export::ImportPanel,
     mihomo_core_panel: mihomo_core::MihomoCorePanel,
     app_update_modal: Entity<app_update::AppUpdateModal>,
+    local_proxy_modal: Entity<local_proxy_modal::LocalProxyModal>,
     routes: state::RoutesState,
     diag: state::DiagnosticsState,
     groups: state::GroupsState,
@@ -242,6 +244,21 @@ impl SurgePilotApp {
                     app.set_status(message.clone(), *is_error, cx);
                 }
                 app_update::AppUpdateEvent::StateChanged => {
+                    cx.notify();
+                }
+            },
+        );
+        let local_proxy_modal = cx.new(|cx| local_proxy_modal::LocalProxyModal::new(window, cx));
+        let sub_local_proxy = cx.subscribe(
+            &local_proxy_modal,
+            |app: &mut SurgePilotApp, _, ev: &local_proxy_modal::LocalProxyEvent, cx| match ev {
+                local_proxy_modal::LocalProxyEvent::Save { old_name, edit } => {
+                    app.apply_save_local_proxy(old_name.clone(), edit.clone(), cx);
+                }
+                local_proxy_modal::LocalProxyEvent::Delete { name } => {
+                    app.apply_delete_local_proxy(name.clone(), cx);
+                }
+                local_proxy_modal::LocalProxyEvent::Closed => {
                     cx.notify();
                 }
             },
@@ -472,6 +489,7 @@ impl SurgePilotApp {
             import_panel: export::ImportPanel::new(),
             mihomo_core_panel: mihomo_core::MihomoCorePanel::new(window, cx),
             app_update_modal,
+            local_proxy_modal,
             routes: state::RoutesState {
                 search_input,
                 new_rule_type: RuleType::DomainSuffix,
@@ -577,6 +595,7 @@ impl SurgePilotApp {
                 subs_sub,
                 backups_sub,
                 sub_update,
+                sub_local_proxy,
             ],
         };
         app.rebuild_render_caches();
@@ -1826,6 +1845,11 @@ impl Render for SurgePilotApp {
             .read(cx)
             .is_open()
             .then(|| self.app_update_modal.clone().into_any_element());
+        let local_proxy_modal = self
+            .local_proxy_modal
+            .read(cx)
+            .is_open()
+            .then(|| self.local_proxy_modal.clone().into_any_element());
 
         h_flex()
             .key_context("SurgePilot")
@@ -1895,6 +1919,10 @@ impl Render for SurgePilotApp {
                 this.toggle_theme(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.local_proxy_modal.read(cx).is_open() {
+                    this.close_local_proxy_modal(cx);
+                    return;
+                }
                 if this.groups.source_modal.is_some() {
                     this.close_group_source_modal(cx);
                     return;
@@ -1996,6 +2024,7 @@ impl Render for SurgePilotApp {
             .children(import_modal)
             .children(mihomo_core_modal)
             .children(group_source_modal)
+            .children(local_proxy_modal)
             .children(app_update_modal)
     }
 }
